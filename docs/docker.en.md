@@ -2,11 +2,11 @@
 
 [简体中文](docker.md)
 
-The full image includes **Claude Code, Codex CLI, Chromium and BabelDOC**. A single container and port serve the reader, access-code settings, CLI management and embedded Web Terminal. There are no gateway/terminal sidecars, secondary ports or browser HTTP Basic prompts.
+The full image includes **Claude Code, Codex CLI, Pi Agent, Chromium, BabelDOC, Git, Beads/Dolt, three TeX engines and MCP**. A single container and port serve the reader, access-code settings, CLI management and embedded Web Terminal. There are no gateway/terminal sidecars, secondary ports or browser HTTP Basic prompts.
 
 ## Start
 
-Use Docker Engine 24+, Compose v2, at least 4 GB RAM and 8 GB free disk.
+Use Docker Engine 24+, Compose v2 and at least 4 GB RAM. Reserve at least 20 GB disk for the full research image including TeX (layer caches need extra space). The [research workspace guide](research-workspaces.en.md) covers the trusted private-deployment boundary, prerequisites, version controls and real compile checks.
 
 ```bash
 git clone https://github.com/Jasaxion/easyread.git
@@ -15,7 +15,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open **http://localhost:8765**. Defaults publish only on loopback and require no username. The first build downloads CLIs, browser/PDF components and the layout model. Later starts can use `docker compose up -d`.
+Open **http://localhost:8765**. Defaults publish only on loopback and require no username. The first build downloads CLIs, browser/PDF components, the layout model, Beads/Dolt and TeX, then runs real dependency/compiler smoke checks. Later starts can use `docker compose up -d`.
 
 ## Access code
 
@@ -46,13 +46,17 @@ For SSH access without public exposure:
 ssh -N -L 8765:127.0.0.1:8765 user@your-server
 ```
 
+Reader Q&A sends a heartbeat every 10 seconds while waiting for the model. Forward streaming responses without buffering and set the upstream idle read timeout comfortably above 10 seconds. Any absolute request deadline must also allow for long answers. After an interruption, refresh and check the conversation before resending.
+
 Then open localhost. Use an external HTTPS reverse proxy for public/untrusted networks. Preserve Host, Origin, Cookie and WebSocket Upgrade/Connection, disable streaming-response buffering and allow required uploads (up to 200 MiB). Deploy at the domain root and forward `/terminal/` to the same backend. Automatic self-signed certificates are no longer used; local HTTP avoids certificate warnings but does not encrypt transport.
 
 ## CLI and terminal inside Settings
 
 Open **Settings → CLI & terminal**:
 
-- Claude Code / Codex cards show installed versions.
+- Claude Code / Codex / Pi Agent cards show installed versions. Missing Pi installations can be installed through npm.
+- After installation/update, click **Rescan** without closing the terminal, or wait for the roughly 15-second visible-panel refresh. Returning to the page also refreshes status. Only CLI cards update; the terminal iframe is not recreated. Polling pauses outside this settings tab and in hidden pages. This checks the EasyRead deployment host/container, not an SSH research workspace.
+- A failed/timed-out version query is distinguished from a missing executable. Failed status requests retain the previous result. An installed version does not prove provider login.
 - **Sign in**, **Login status** and **Update** run directly in the embedded terminal.
 - **Open terminal** starts an interactive shell; no second website or password.
 - Open CLI login links in your own browser and paste verification codes when requested. Codex uses device authentication rather than a publicly exposed OAuth callback.
@@ -66,8 +70,13 @@ easyread-cli login claude
 easyread-cli login codex
 easyread-cli auth-status claude
 easyread-cli auth-status codex
+easyread-cli install pi
+easyread-cli login pi             # Use /login and /model inside Pi
+easyread-cli auth-status pi       # Native default provider, or add --provider anthropic
 easyread-cli update all
 ```
+
+Pi installation/updates use `npm install --global --ignore-scripts @earendil-works/pi-coding-agent@latest` (Node.js 22.19+). Builds default to `PI_AGENT_VERSION=latest`; set an exact version in `.env` if needed. Docker cache does not track npm latest changes: use the terminal updater for a new release. Existing CLI HOME volumes are never overwritten by rebuilt images; click **Install** if an older HOME has no Pi. Pi authentication status checks only the chosen provider, without refreshing credentials or printing keys; an unset default shows setup instructions. Pi full mode has no built-in sandbox or per-tool approval prompts; use trusted private deployments only.
 
 Installation does not prove login, account entitlement, regional availability or quotas. Host logins are not copied and paid model calls are not made automatically. Update CLIs while model/PDF jobs are idle.
 

@@ -1,3 +1,6 @@
+# Lite includes the Python/MCP runtime, not Agent CLIs, Git/bd/Dolt or TeX.
+# Capability diagnostics explain missing tools; switch to full for the complete
+# research workspace. See docs/research-workspaces.en.md.
 services:
   easyread:
     build:
@@ -19,6 +22,20 @@ services:
       EASYREAD_HOME: /data/EasyRead
       EASYREAD_HOST: 0.0.0.0
       EASYREAD_PORT: "8765"
+      # Remote terminals need only OpenSSH here; ttyd runs on the remote host.
+      EASYREAD_TERMINAL: ${EASYREAD_TERMINAL:-0}
+      # Unset values leave config.json authoritative.
+      EASYREAD_OPEN_API:
+      EASYREAD_MCP:
+      EASYREAD_PUBLIC_URL:
+      EASYREAD_ACCESS_CODE: ${EASYREAD_ACCESS_CODE:-}
+      EASYREAD_ACCESS_COOKIE: ${EASYREAD_ACCESS_COOKIE:-easyread_session}
+      EASYREAD_ALLOWED_HOSTS: ${EASYREAD_ALLOWED_HOSTS:-}
+      EASYREAD_TEX_TIMEOUT: ${EASYREAD_TEX_TIMEOUT:-120}
+      EASYREAD_WORKSPACE_MAX_ACTIVE: ${EASYREAD_WORKSPACE_MAX_ACTIVE:-4}
+      EASYREAD_WORKSPACE_MAX_RUNTIMES: ${EASYREAD_WORKSPACE_MAX_RUNTIMES:-8}
+      EASYREAD_WORKSPACE_IDLE_GRACE: ${EASYREAD_WORKSPACE_IDLE_GRACE:-300}
+      EASYREAD_WORKSPACE_TURN_TIMEOUT: ${EASYREAD_WORKSPACE_TURN_TIMEOUT:-0}
     volumes:
       - easyread-data:/data/EasyRead
     extra_hosts:

@@ -17,7 +17,9 @@ def post(app, ws, parts: list[str], body: dict):
         return paper_post(app, ws, action, body)
     if action == "translate-selection":
         from ..translate.selection import translate
-        return translate(ws, body)
+        from .task_notices import RequestNotice
+        with RequestNotice(app, "translate-selection", paper_id=ws.id):
+            return translate(ws, body)
     if action == "chat-export":
         from ..export.chat_markdown import export
         return export(ws, body)
@@ -43,6 +45,12 @@ def post(app, ws, parts: list[str], body: dict):
             raise ValueError(tr("ops 必须是数组"))
         res = ws.apply_reader_ops(ops, client=str(body.get("client", ""))[:40])
         res["versions"] = ws.versions()
+        if any(isinstance(op, dict) and (op.get("op") == "edit" or
+               (op.get("op") == "note" and isinstance(op.get("note"), dict) and op["note"].get("ai_annotation_id"))) for op in ops):
+            # Keep the acknowledged version above: non-PWA clients must still
+            # poll any derived anchor updates instead of caching them unseen.
+            from .research_api import refresh_annotations
+            refresh_annotations(ws)
         return res
     if action == "item":
         return ws.patch_item(body)

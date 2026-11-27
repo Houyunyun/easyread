@@ -10,7 +10,8 @@ from functools import lru_cache
 
 from ..app import config, i18n
 
-PUBLIC = {"/sw.js", "/manifest.webmanifest", "/pwa/shell/library", "/pwa/shell/reader"}
+PUBLIC = {"/sw.js", "/manifest.webmanifest", "/pwa/shell/library", "/pwa/shell/reader",
+          "/web/css/pwa.css", "/web/js/common/pwa-window.js"}
 PUBLIC.update(f"/web/pwa/icon-{size}.png" for size in (180, 192, 512))
 
 
@@ -46,7 +47,8 @@ def worker():
         assets.update(re.findall(r'(?:src|href)="(/web/[^"?#]+)"', (web / name).read_text(encoding="utf-8")))
     for folder in ("vendor", "stickers", "i18n", "pwa"):
         assets.update("/web/" + p.relative_to(web).as_posix() for p in (web / folder).rglob("*")
-                      if p.is_file() and p.suffix in (".js", ".css", ".woff2", ".svg", ".png", ".webp", ".json"))
+                      if p.is_file() and "whiteboard" not in p.relative_to(web).parts
+                      and p.suffix in (".js", ".css", ".woff2", ".svg", ".png", ".webp", ".json"))
     # Shell routes are deliberately data-free; language dictionaries are bundled.
     files = sorted(assets)
     digest = hashlib.sha256()

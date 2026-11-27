@@ -199,9 +199,18 @@ class Library:
         write_json_atomic(ws.item_path, item)
         return ws, True
 
-    def import_reference(self, ref: str, kind: str = "auto") -> tuple[Workspace, bool]:
+    def import_reference(self, ref: str, kind: str = "auto", *, progress=None, cancel=None) -> tuple[Workspace, bool]:
         """Keep scholarly/PDF resolution; fall back to a frozen web article for ordinary URLs."""
         from ..weblog import snapshot
+        from concurrent.futures import CancelledError
+
+        def checkpoint(phase, message):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            if progress:
+                progress(phase, 0, 0, message)
+
+        checkpoint("resolve", tr("正在识别链接或论文编号"))
         ref = (ref or "").strip().strip("<>")
         if kind not in ("auto", "web", "pdf"):
             raise ValueError("Unknown import type")
@@ -213,7 +222,9 @@ class Library:
                 return existing, False
         if kind != "web":
             try:
+                checkpoint("fetch", tr("正在查找并下载论文"))
                 data, name, meta = self.fetch(ref)
+                checkpoint("save", tr("正在保存文献"))
                 return self.create_from_pdf(data, name, meta)
             except sources.SourceError:
                 parsed = urlparse(ref)
@@ -223,7 +234,24 @@ class Library:
         ws = self.ws(digest[:12])
         if ws:
             return ws, False
-        html, meta, blocks = snapshot.fetch(canonical)
+        checkpoint("fetch", tr("正在抓取网页正文"))
+        html, meta, blocks = snapshot.fetch(canonical, progress=progress, cancel=cancel) if progress or cancel is not None else snapshot.fetch(canonical)
+        checkpoint("save", tr("正在保存文献"))
+        return self._create_web_snapshot(digest, html, meta, blocks)
+
+    def create_from_html(self, html: str, title: str = "", source_id: str = "") -> tuple[Workspace, bool]:
+        """Content-addressed private snapshot; changes create a new article, never overwrite notes."""
+        from ..weblog import upload
+        import json
+        upload.validate(html, title, source_id)
+        digest = sha256_bytes(("uploaded-html:" + json.dumps([html, title, source_id], ensure_ascii=False)).encode())
+        existing = self.ws(digest[:12])
+        if existing:
+            return existing, False
+        frozen, meta, blocks = upload.prepare(html, title, source_id)
+        return self._create_web_snapshot(digest, frozen, meta, blocks, cover=False)
+
+    def _create_web_snapshot(self, digest, html, meta, blocks, *, cover=True):
         ws = Workspace(self.root / digest[:12])
         ws.root.mkdir(parents=True, exist_ok=True)
         with dir_lock(ws.root):
@@ -249,11 +277,12 @@ class Library:
                 "translation": {"done_pages": list(range(1, meta["page_count"] + 1)),
                                 "en_pages": list(range(1, meta["page_count"] + 1)), "gaps_checked": True}}
             write_json_atomic(ws.paper_path, paper)
-        from ..weblog.cover import ensure
-        try:
-            ensure(ws, paper)
-        except (OSError, ValueError):
-            log.exception("生成网页封面失败 %s", ws.id)
+        if cover:
+            from ..weblog.cover import ensure
+            try:
+                ensure(ws, paper)
+            except (OSError, ValueError):
+                log.exception("生成网页封面失败 %s", ws.id)
         return ws, True
 
     def fetch(self, ref: str) -> tuple[bytes, str, dict]:

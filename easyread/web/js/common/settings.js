@@ -13,6 +13,8 @@
   PR.opt = (list, val) => list.map(([v, l]) => '<option value="' + PR.esc(v) + '"' + (String(v) === String(val) ? " selected" : "") + ">" + PR.esc(l) + "</option>").join("");
 
   PR.openSettings = async function (tab) {
+    // Device-local install/cache settings remain reachable without server APIs.
+    if (PR.pwa?.offline && PR.openPwaSettings) return PR.openPwaSettings();
     PR.settingsTabs[st.tab]?.dispose?.();
     await modelSaveQueue;
     const [d, chat] = await Promise.all([PR.api("/api/config"), PR.api("/api/chat/models").catch(() => null)]);
@@ -109,7 +111,13 @@
     return modelSaveQueue;
   };
 
+  PR.flushModelSettings = async function () {
+    await modelSaveQueue;
+    if (st.modelSavePhase === "error") throw new Error(st.modelSaveDetail || PR.t("保存失败"));
+  };
+
   async function save() {
+    const previousTabs = PR.feature("multi_tabs");
     await modelSaveQueue;
     sync();
     if (st.tab === "proxy") {
@@ -132,7 +140,12 @@
       PR.ls.set("easyread-prefs", Object.assign(PR.ls.get("easyread-prefs", {}), st.type));
       if (PR.resetAllType) PR.resetAllType(st.type); else PR.savePrefs("reader", st.type);
     }
+    await PR.flushPrefs?.();
+    if (previousTabs !== PR.feature("multi_tabs")) {
+      await PR.api("/api/prefs", { method: "POST", body: { ui: { features: PR.features, keys_on: PR.keysOn } } });
+    }
     const reloadTarget = () => {
+      if (previousTabs !== PR.feature("multi_tabs") && PR.applyTabsMode) return PR.applyTabsMode();
       const w = (window.parent && window.parent !== window && window.parent.easyreadTabs) ? window.parent : window;
       w.location.reload();
     };
@@ -148,6 +161,7 @@
     PR.toast(PR.t("设置已保存"));
     PR.onSettingsSaved && PR.onSettingsSaved();
     PR.emit("settings-saved", st);
+    if (previousTabs !== PR.feature("multi_tabs")) await PR.applyTabsMode?.();
   }
 
   // Test a card or unsaved form without changing the default translation engine.
@@ -269,7 +283,7 @@
     if (t && t.change && t.change(e, st, dlg())) render();
   });
   document.addEventListener("keydown", (e) => {
-    if (document.querySelector('.translation-dialog, dialog.confirm[open]')) return;
+    if (document.querySelector('.translation-dialog, dialog.confirm[open], #pwaDialog[open]')) return;
     if (!dlg().classList.contains("open")) return;
     const t = PR.settingsTabs[st.tab];
     if (st.recording && t && t.key) { e.preventDefault(); e.stopImmediatePropagation(); if (t.key(e, st)) render(); return; }

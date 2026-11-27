@@ -76,6 +76,8 @@
         const text = roots?.length ? fullText(roots) : "";
         let i = findQuote(text, n.quote, n.prefix, n.suffix, n.start);
         if (i >= 0) return { el: roots, i };
+        const smart = roots?.length && PR.matchSmartQuote?.(roots, n);
+        if (smart) return { el: roots, ...smart };
         // Older web highlights may include literal $TeX$. Match their displayed
         // equivalent after math rendering without rewriting the saved note.
         if (roots?.length && PR.webMathHtml && /\$|\\[([]/.test(n.quote)) {
@@ -98,6 +100,8 @@
     for (const el of [first, second]) {
       const i = el ? findQuote(fullText(el), n.quote, n.prefix, n.suffix, n.start) : -1;
       if (i >= 0) return { el, i };
+      const smart = el && PR.matchSmartQuote?.(el, n);
+      if (smart) return { el, ...smart };
     }
     return null;
   }
@@ -118,13 +122,15 @@
     for (const n of PR.myNotes()) {
       if (!n.quote || n.unmarked) continue;
       const attrs = { class: "hl c-" + (n.color || "yellow") + (n.style === "underline" ? " s-ul" : "") + (n.kind === "question" ? " q" : ""), "data-note": n.id };
-      for (const p of spans(n)) items.push({ id: n.id, p, attrs });
+      const stale = (n.ai_generated || n.ai_annotation_id) && n.stale === true;
+      for (const p of spans(n)) items.push({ id: n.id, p, attrs, stale });
     }
     for (const e of S.discussion.entries || []) if (e.quote && e.anchor) items.push({ id: e.id, p: e, attrs: { class: "hl agent", "data-card": e.id } });
     const seen = new Set(), miss = new Set();  // 跨段的划线有一段找不到就算丢了
-    for (const { id, p, attrs } of items) {
+    for (const { id, p, attrs, stale } of items) {
       if (onlyBlock && p.anchor !== onlyBlock) continue;
       seen.add(id);
+      if (stale) { miss.add(id); continue; }
       const at = locate(p);
       if (!at) { miss.add(id); continue; }
       wrap(at.el, at.i, at.i + (at.length ?? p.quote.length), attrs);
@@ -230,7 +236,7 @@
   });
 
   function showSelbar() {
-    if (PR.readerInput?.suppressing()) return;
+    if (PR.readerInput?.suppressing() || PR.selectionToolbarHeld?.()) return;
     pendingSel = readSelection();
     const bar = selbar();
     if (!pendingSel) { bar.classList.remove("open"); return; }
@@ -241,6 +247,7 @@
       '<span class="dots pen-' + pen + '">' + PR.HL_COLORS.map(([c, name], i) =>
       '<button data-s="highlight" data-color="' + c + '" class="dot-' + c + '" title="' + (pen === "underline" ? PR.t("{color}色下划线", { color: name }) : PR.t("{color}色荧光笔", { color: name })) + (PR.keysOn ? PR.t("（{k}）", { k: i + 1 }) : "") + '"></button>').join("") + "</span>" +
       '<button data-s="note" title="' + PR.t("写笔记（N）") + '">' + PR.icon("note", "sm") + PR.t("笔记") + "</button>" +
+      (PR.store.mode === "server" && PR.feature?.("whiteboard") ? '<button data-s="whiteboard" title="' + PR.t("引用到白板") + '">' + PR.t("白板") + '</button>' : "") +
       '<button data-s="paper-note" title="' + PR.t("引用到论文笔记") + '">' + PR.icon("note", "sm") + PR.t("论文笔记") + "</button>" +
       '<button data-s="question" title="' + PR.t("提问（Q）") + '">' + PR.icon("question", "sm") + PR.t("提问") + "</button>" +
       (PR.store.mode === "server" ? '<button data-s="translate" title="' + PR.t("翻译选中文字，学习词义和用法") + '">' + PR.icon("en", "sm") + PR.t("翻译") + "</button>" : "") +
@@ -257,7 +264,7 @@
   PR.showSelectionBar = showSelbar;
   document.addEventListener("mouseup", (e) => { if (!(e.target.closest && e.target.closest("#selbar, #blockbar"))) setTimeout(showSelbar, 10); });
   document.addEventListener("keyup", (e) => { if (e.shiftKey && e.key.startsWith("Arrow")) showSelbar(); });
-  document.addEventListener("selectionchange", PR.debounce(() => { const s = getSelection(); if ((!s || s.isCollapsed) && !PR.webReadSelection?.()) selbar().classList.remove("open"); }, 120));
+  // Native long-press/handle selection and toolbar focus are coordinated in selection-touch.js.
 
   function resolveHighlight(part) {
     const at = locate(part);
@@ -279,6 +286,7 @@
 
   PR.selectionAction = function (kind, color, selectedPen) {
     if (!pendingSel) return;
+    PR.selectionToolbarDidAct?.();
     const { anchor, key, start, quote, prefix, suffix, side, parts, rect, quoteContent } = pendingSel;
     pendingSel = null;
     if (kind !== "highlight") {
@@ -286,6 +294,7 @@
       getSelection().removeAllRanges();
       PR.webClearSelection?.();
     }
+    if (kind === "whiteboard") { PR.whiteboard?.quote(parts || [{ anchor, quote }]); return; }
     if (kind === "paper-note") { PR.openPaperNote(); PR.paperNoteEditor.insertSources(parts || [{ anchor, quote, quoteContent }]); return; }
     if (kind === "translate") { PR.translateSelection({ anchor, quote, rect }); return; }
     if (kind === "en") { PR.toggleEn(anchor, true); return; }

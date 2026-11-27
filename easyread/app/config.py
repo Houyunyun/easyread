@@ -45,6 +45,7 @@ DEFAULTS = {
     "concurrency": 0,            # 同时译几段（分段并行，见 segments.py）；0 是自动，每段约 2 批、最多 4 段；手动最多 8 段
     "concurrency_v": 2,          # 1.3.1 起 concurrency 的意思变了，旧配置的 1 当成自动，见 load
     "claude": {"command": "claude", "model": "", "reasoning_effort": "", "extra_args": [], "timeout": 1200},
+    "pi": {"command": "pi", "model": "", "reasoning_effort": "", "extra_args": [], "timeout": 1200},
     "codex": {"command": "codex", "model": "", "reasoning_effort": "", "service_tier": "", "extra_args": [], "timeout": 1200},
     "codebuddy": {"command": "codebuddy", "model": "", "extra_args": [], "timeout": 1200},
     "zcode": {"command": "zcode", "model": "", "extra_args": [], "timeout": 1200},
@@ -57,6 +58,7 @@ DEFAULTS = {
     "openai": {"preset": "", "base_url": "", "api": "chat", "api_key": "", "model": "", "vision": False, "timeout": 600},
     # 阅读页右侧“问 AI”的模型名单和默认模型，见 chat_models.py
     "chat": copy.deepcopy(DEFAULT_CHAT),
+    "qa_model_policies": {},  # Optional per-entry Q&A policies; missing entries inherit qa_cli.
 }
 
 def _merge(base: dict, over: dict) -> dict:
@@ -97,6 +99,10 @@ def temp_library() -> bool:
 def save(patch: dict) -> dict:
     with SAVE_LOCK:
         cfg = _merge(_merge(DEFAULTS, _saved()), patch)
+        if isinstance(patch.get("chat"), dict) and "models" in patch["chat"]:
+            live = {m["id"]: m.get("engine") for m in (cfg["chat"].get("models") or DEFAULT_CHAT["models"]) if isinstance(m, dict) and m.get("id")}
+            cfg["qa_model_policies"] = {mid: policy for mid, policy in (cfg.get("qa_model_policies") or {}).items()
+                                        if mid in live and isinstance(policy, dict) and policy.get("engine") == live[mid]}
         write_json_atomic(CONFIG_PATH, cfg)
         return load()
 

@@ -7,6 +7,9 @@
   let active = false, hidden = false, erasing = false, color = colors[0], width = 2, drawing = null, erasingStrokes = null, last = null, erasePrevious = null, eraseCursor = null, eraserWidth = 24, textMode = false;
   const undo = [], redo = [];
   let pointerId = null;
+  let pencilPreview = null, committingPencil = false, frontSticker = null;
+  const optimizePencil = () => PR.readerInput?.ipadSafari === true && PR.feature?.("ipad_ink") !== false &&
+    typeof window.requestAnimationFrame === "function" && typeof PR.createIPadPencilPreview === "function" && typeof PR.createIPadInkRenderer === "function";
   let inputMode = PR.ls?.get("paperread-ink-input-mode", "mouse") === "pen" ? "pen" : "mouse";
   const strokes = () => Object.values(PR.state.reader.ink || {}).filter(stroke => !stroke.deleted);
   const stage = () => document.getElementById("stage");
@@ -25,14 +28,19 @@
     return d + `L${finite(end[0])} ${finite(end[1])}`;
   }
 
-  function render() {
+  const ipadRendering = () => optimizePencil() && active && inputMode === "pen" && !erasing && !erasingStrokes && !PR.stickerMode;
+  const ipadRenderer = PR.createIPadInkRenderer?.(window, {paint:paintSaved, enabled:ipadRendering,
+    busy:() => !!pencilPreview || !!PR.readerInput?.panning?.() || !!PR.readerInput?.penContact?.()});
+  function render() { if (ipadRenderer) ipadRenderer.request(); else paintSaved(); }
+  function paintSaved(onlyStroke = null) {
     if (!layer) return;
     const host = stage(), sr = host.getBoundingClientRect();
-    layer.setAttribute("viewBox", `0 0 ${Math.max(1, host.clientWidth)} ${Math.max(1, host.scrollHeight)}`);
-    layer.style.width = host.clientWidth + "px"; layer.style.height = host.scrollHeight + "px";
-    layer.replaceChildren();
-    PR.renderStickers?.(layer, sr, host, "back");
-    for (const stroke of hidden ? [] : strokes()) {
+    if (!onlyStroke) {
+      layer.setAttribute("viewBox", `0 0 ${Math.max(1, host.clientWidth)} ${Math.max(1, host.scrollHeight)}`);
+      layer.style.width = host.clientWidth + "px"; layer.style.height = host.scrollHeight + "px";
+      layer.replaceChildren(); PR.renderStickers?.(layer, sr, host, "back");
+    }
+    for (const stroke of hidden ? [] : onlyStroke ? [onlyStroke] : strokes()) {
       if (!colorOk(stroke.color) || !Number.isFinite(stroke.width) || stroke.width < 1 || stroke.width > 12 ||
           !Array.isArray(stroke.ref) || stroke.ref.length !== 2 || stroke.ref.some(v => !Number.isFinite(v) || v < 1 || v > 5000) ||
           !Array.isArray(stroke.points) || !stroke.points.length || stroke.points.length > 2000 ||
@@ -56,9 +64,13 @@
         outline.setAttribute("stroke-linecap","round"); outline.setAttribute("stroke-linejoin","round"); outline.setAttribute("stroke-opacity",".6"); outline.setAttribute("vector-effect","non-scaling-stroke"); outline.setAttribute("pointer-events","none");
         layer.append(outline);
       }
-      layer.append(path);
+      if (onlyStroke) layer.insertBefore(path, frontSticker?.parentNode === layer ? frontSticker : null);
+      else layer.append(path);
     }
-    PR.renderStickers?.(layer, sr, host, "front");
+    if (!onlyStroke) {
+      const count = layer.children?.length || 0; PR.renderStickers?.(layer, sr, host, "front");
+      frontSticker = layer.children?.[count] || null;
+    }
   }
   PR.renderInk = render;
   PR.inkActive = () => active;
@@ -75,7 +87,8 @@
   }
   function addStroke(stroke) {
     PR.commit({ op: "ink", stroke });
-    undo.push({ add: [stroke] }); redo.length = 0; render();
+    undo.push({ add: [stroke] }); redo.length = 0;
+    if (committingPencil) ipadRenderer.commit(stroke); else render();
   }
   function replay(entry, undoing) {
     if (entry.selection) {
@@ -145,8 +158,11 @@
   };
   function finish() {
     if (!drawing) return;
-    const stroke = drawing; drawing = null;
-    if (stroke.points.length) addStroke(stroke);
+    const stroke = drawing, preview = pencilPreview;
+    drawing = null; pencilPreview = null; committingPencil = !!preview;
+    // Publish saved ink before removing the independent live surface: no blank hand-off.
+    try { if (stroke.points.length) addStroke(stroke); }
+    finally { preview?.dispose(); committingPencil = false; }
   }
   function eraseAt(e, gesture) {
     const next = { x:e.clientX, y:e.clientY }, previous = erasePrevious || next;
@@ -198,7 +214,7 @@
     if (button) {
       button.textContent = inputMode === "pen" ? PR.t("仅手写笔") : PR.t("鼠标 / 触摸");
       button.setAttribute("aria-pressed", String(inputMode === "pen"));
-      button.title = PR.t("切换输入方式：仅手写笔模式只允许笔操作画布；落笔时防止误触，抬笔后可用鼠标操作工具栏");
+      button.title = PR.t("仅手写笔：笔绘写，手指拖动翻页；落笔时防止误触。切换后可用鼠标或手指绘写。");
     }
   }
   PR.setInkInputMode = mode => {
@@ -229,12 +245,19 @@
     const group = last && last.anchor === block.dataset.id && last.color === color && last.width === width && now() - last.time < 8000 &&
       Math.hypot(p[0] - last.point[0], p[1] - last.point[1]) < 90 ? last.group : PR.uid("ink");
     drawing = { id: PR.uid("ink"), group, anchor: block.dataset.id, ref: [r.width, r.height], textHash: PR.hashText(block.innerText || ""), points: [p], color, width, created: PR.nowIso() };
+    if (optimizePencil() && e.pointerType === "pen") {
+      pencilPreview = PR.createIPadPencilPreview(window, {layer, stage:stage(), block, rect:r, stroke:drawing, pathData});
+      pencilPreview.paint();
+    }
     capturePointer(e.pointerId);
   });
-  layer.addEventListener("pointermove", e => {
+  function moveInk(e) {
     if (!PR.readerInput.acceptsCanvas(e) || (pointerId !== null && pointerId !== e.pointerId)) return;
     if (active && (erasing || erasingStrokes)) cursor(e);
-    if (drawing) {
+    if (drawing && pencilPreview) {
+      if (!pencilPreview.samples(e)) { endGesture(); return; }
+      pencilPreview.schedule();
+    } else if (drawing) {
       const block = document.getElementById("b-" + drawing.anchor), r = block.getBoundingClientRect(), p = point(e, r);
       const prev = drawing.points[drawing.points.length - 1];
       if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) >= 1.2) {
@@ -242,27 +265,40 @@
         renderPreview();
       }
     } else if (active && erasingStrokes && (e.buttons & 33)) eraseAt(e, erasingStrokes);
-  });
+  }
+  layer.addEventListener("pointermove", moveInk);
   layer.addEventListener("pointerleave", () => { if (eraseCursor && !erasingStrokes) eraseCursor.hidden = true; });
-  layer.addEventListener("pointerup", e => {
+  function liftInk(e) {
     if (pointerId !== e.pointerId) return;
+    if (drawing) pencilPreview?.samples(e, true);
     if (drawing) { const d = drawing; finish(); last = { anchor: d.anchor, color: d.color, width: d.width, time: now(), point: d.points[d.points.length - 1], group: d.group }; }
     endGesture();
-  });
+  }
+  layer.addEventListener("pointerup", liftInk);
+  PR.forwardInkPointer = e => { if (e.type === "pointermove") moveInk(e); else if (e.type === "pointerup") liftInk(e); else PR.finishInkGesture(e.pointerId); };
   for (const type of ["pointercancel", "lostpointercapture"])
-    layer.addEventListener(type, e => { if (e.pointerId === pointerId) endGesture(); });
+    layer.addEventListener(type, e => {
+      if (type === "lostpointercapture" && PR.readerInput?.keepsPenContact?.(e.pointerId)) return;
+      if (e.pointerId === pointerId) endGesture();
+    });
   window.addEventListener("blur", endGesture);
-  window.addEventListener("scroll", endGesture, { passive: true });
+  window.addEventListener("scroll", () => {
+    if (pencilPreview?.geometryValid()) { pencilPreview.schedule(); return; }
+    endGesture();
+  }, { passive: true });
   // Safari may leave the large SVG stale after scrolling. Recover at rest, not on every frame.
   const ua = window.navigator?.userAgent || "";
-  if (/AppleWebKit/.test(ua) && /Safari\//.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS|Android/.test(ua)) {
+  const safari = /AppleWebKit/.test(ua) && /Safari\//.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS|Android/.test(ua);
+  if (safari || PR.readerInput?.ipadSafari) {
     const repaintAfterScroll = PR.debounce(() => {
-      if (document.hidden || drawing || erasingStrokes) return;
+      const optimizedPan = PR.readerInput?.ipadSafari && PR.feature?.("ipad_ink") !== false;
+      if ((!safari && !optimizedPan) || document.hidden || drawing || erasingStrokes || (optimizedPan && PR.readerInput.panning?.())) return;
       if (strokes().length || Object.values(PR.state.reader.stickers || {}).some(s => !s.deleted)) render();
     }, 120);
     window.addEventListener("scroll", repaintAfterScroll, { passive: true });
     window.addEventListener("scrollend", repaintAfterScroll.flush, { passive: true });
     layer.addEventListener("pointerdown", repaintAfterScroll.cancel);
+    if (PR.readerInput?.ipadSafari) PR.on("ink-pan-end", detail => { if (detail?.moved !== false) repaintAfterScroll(); });
   }
   document.addEventListener("visibilitychange", () => { if (document.hidden) endGesture(); });
   function renderPreview() {
@@ -311,6 +347,7 @@
   tools.addEventListener("click", e => {
     const button = e.target.closest("button"); if (!button) return;
     endGesture();
+    if (button.hasAttribute("data-ink-close")) { PR.setInkActive(false); return; }
     if (button.hasAttribute("data-ink-input")) PR.setInkInputMode(inputMode === "pen" ? "mouse" : "pen");
     if (button.dataset.inkColor) { PR.setStickerMode?.(false); PR.closeStickerPanel?.(); setColor(button.dataset.inkColor, button); }
     if (button.hasAttribute("data-ink-erase")) { PR.setStickerMode?.(false); PR.closeStickerPanel?.(); textMode = false; tools.querySelector("[data-ink-text]")?.setAttribute("aria-pressed", "false"); setEraser(true); showEraserSize(true); }
@@ -338,10 +375,19 @@
     if (e.key.toLowerCase() === "z" && PR.inkHistory(e.shiftKey)) e.preventDefault();
     if (e.key.toLowerCase() === "y" && PR.inkHistory(true)) e.preventDefault();
   });
-  const layoutObserver = new ResizeObserver(PR.debounce(() => { endGesture(); render(); }, 100));
+  const repaintAfterLayout = PR.debounce(() => {
+    if (!pencilPreview || !pencilPreview.geometryValid()) endGesture();
+    render();
+  }, 100);
+  const layoutObserver = new ResizeObserver(() => {
+    if (pencilPreview && !pencilPreview.geometryValid()) endGesture();
+    if (ipadRendering()) render(); else repaintAfterLayout();
+  });
+  PR.on("ink-contact-end", () => ipadRenderer?.resume());
+  PR.on("ink-pan-end", () => ipadRenderer?.resume());
   layoutObserver.observe(document.getElementById("paper")); layoutObserver.observe(stage());
   PR.on("rendered", () => setTimeout(render, 0));
   PR.on("block-rendered", () => setTimeout(render, 0));
-  PR.on("reader", op => { if (op?.op === "ink" || op?.op === "ink_del") render(); });
+  PR.on("reader", op => { if (!committingPencil && (op?.op === "ink" || op?.op === "ink_del")) render(); });
   PR.on("remote", changed => { if (changed.includes("paper") || changed.includes("reader")) setTimeout(render, 0); });
 })(window.PR);

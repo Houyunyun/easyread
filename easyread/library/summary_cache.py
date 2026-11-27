@@ -20,7 +20,7 @@ class _Entry:
     size: int
 
 
-def _version(ws: Workspace) -> tuple:
+def summary_version(ws: Workspace) -> tuple:
     names = ("paper.json", "item.json", "reader.json", "discussion.json", "job.json",
              "source.pdf", "source.html")
     def scan(folder, wanted):
@@ -60,7 +60,7 @@ class SummaryCache:
             live, items, size = {}, [], 0
             def read_entry(ws):
                 # Capture before loading so concurrent writes invalidate the next read.
-                version = _version(ws)
+                version = summary_version(ws)
                 entry = self._papers.get(ws.root)
                 try:
                     cacheable = True

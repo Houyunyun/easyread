@@ -1,20 +1,53 @@
 """HTTP streaming for the reader chat, including attachment lifecycle."""
 import json
 import threading
+from contextlib import contextmanager
 from ..chat import answer_styles, chat, chat_models, chat_store, documents
 from ..app import config
 from ..app.i18n import tr
 from ..app.log import log
 from ..engines import engines, usage
+from .task_notices import RequestNotice
+
+HEARTBEAT_SECONDS = 10
+
+
+@contextmanager
+def _keepalive(send, cancel):
+    """Whole-turn engines can be silent for minutes. Keep the HTTP stream alive."""
+    finished = threading.Event()
+
+    def pulse():
+        while not finished.wait(HEARTBEAT_SECONDS):
+            try:
+                send({"heartbeat": True})
+            except OSError:
+                cancel.set()
+                return
+
+    timer = threading.Thread(target=pulse, name="reader-chat-heartbeat", daemon=True)
+    timer.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        timer.join()
+
 
 def handle(self, ws, body: dict):
+    with RequestNotice(getattr(self, "app", None), "reader-chat", paper_id=ws.id) as activity:
+        return _handle(self, ws, body, activity)
+
+
+def _handle(self, ws, body: dict, activity):
     """流式回答：一行一个 JSON，{"t": 片段} … 最后 {"done": true, "id": …} 或 {"error": …}。"""
-    text = (body.get("text") or "").strip()
+    text = (body.get("text") or "").strip() or (tr("请解释这张图片。") if body.get("images") else "")
     if not text:
         raise ValueError(tr("问题是空的"))
     thread = chat_store.get(ws, body.get("thread"))
     style = answer_styles.parse(body.get("answer_style", (thread or {}).get("answer_style")))
     cfg = config.load()
+    chat_models.require_qa_model(cfg, body.get("model"))
     ecfg, m = chat_models.engine_cfg(cfg, body.get("model"))
     from ..chat import chat_options
     options = chat_options.apply(ecfg, body.get("chat_options"))
@@ -34,20 +67,24 @@ def handle(self, ws, body: dict):
     prompt_text += documents.context((past + [user])[-chat.HISTORY:])
     images = chat.receive_images(ws, body.get("images"), ecfg)
     user["images"] = images
-    self.send_response(200)
-    self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-    self.send_header("Cache-Control", "no-store")
-    self.send_header("Connection", "close")
-    self.end_headers()
-    self.close_connection = True
     cancel = threading.Event()
+    write_lock = threading.Lock()
+    committed = False
     pieces: list[str] = []
     meter = usage.Meter(ecfg["engine"])
 
     def send(obj):
-        self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-        self.wfile.flush()
+        with write_lock:
+            self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
     try:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
         send({"model": model, "thread": tid, "answer_style": style,
               "documents": [{k: f[k] for k in ("name", "truncated")} for f in user["documents"]]})
         def seen(actual):
@@ -60,18 +97,25 @@ def handle(self, ws, body: dict):
             send({"model": model})
         attachments = chat.image_paths(ws, past + [user])
         image_options = {"images": attachments} if attachments else {}
-        for piece in chat.stream(ecfg, prompt_text, ws.root, cancel, seen, meter, qa=True, **image_options):
-            pieces.append(piece)
-            send({"t": piece})
+        with _keepalive(send, cancel):
+            for piece in chat.stream(ecfg, prompt_text, ws.root, cancel, seen, meter, qa=True, **image_options):
+                pieces.append(piece)
+                send({"t": piece})
+        if cancel.is_set():
+            raise engines.Cancelled()
         msg = chat_store.append(ws, tid, user, "".join(pieces), m["id"], model, meter.snapshot())
+        committed = True
+        activity.finish("completed")
         send({"done": True, "id": msg["id"], "usage": msg.get("usage")})
-    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-        cancel.set()  # 读者点了停止或关了页面
-        if pieces:
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, engines.Cancelled) as exc:
+        disconnected = cancel.is_set() or not isinstance(exc, engines.Cancelled)
+        cancel.set()
+        if not committed:
+            activity.finish("cancelled")
+        if pieces and disconnected and not committed:
             chat_store.append(ws, tid, {**user, "note": None}, "".join(pieces) + "\n\n" + tr("（已停止）"), m["id"], model, meter.snapshot())
-    except engines.Cancelled:
-        pass
     except Exception as e:  # noqa: BLE001
+        activity.finish("failed")
         log.exception("对话出错 %s", ws.id)
         try:
             send({"error": str(e)[:500]})

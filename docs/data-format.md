@@ -1,10 +1,36 @@
 # 数据格式
 
+## whiteboard.json（按需创建）
+
+每篇文献目录下可选的 `whiteboard.json` 独立保存白板，不加入 `reader.json` 或每次阅读的 state 响应。只有用户明确创建才产生文件；已有文献无需迁移。
+
+```json
+{"schema": 1, "revision": "opaque-revision", "updated": "ISO timestamp", "scene": {"type": "excalidraw", "version": 2, "source": "EasyRead", "elements": [], "appState": {}, "files": {}, "libraryItems": []}}
+```
+
+预览是同目录的 `whiteboard-preview-<revision>.png`，只为当前已保存场景生成；成功更新预览时清理旧版本图片。白板读取返回预览就绪状态，当前版本没有对应 PNG 时不会回退到旧图。删除白板会移除 `whiteboard.json` 和预览；文献回收/恢复/永久删除仍沿用整个目录的操作，因此白板与笔记不会脱离当前文档。
+
+成功保存另记录最后一个 `mutation` 和场景 `digest`，以幂等恢复丢失的确认。写入使用文献目录锁、fsync 与原子替换；损坏文件拒绝覆盖。引用卡片保留文本快照、`/read/<id>#b-<anchor>` 链接与 `customData.easyread` 来源元数据。图片以 data URL 嵌入，随文献目录备份/移动；不能只备份 reader.json。单个场景最多 32 MiB、20,000 个元素及 2,000 个素材库条目。
+
+浏览器 IndexedDB `easyread-whiteboard-drafts` 仅保留未确认的编辑，按源站、`library_id:paper_id` 和独立编辑会话隔离，包含场景/图片、基础版本及待重试的不可变请求。授权读取对应库后才提供恢复入口，确认保存后清除。PWA 默认应用壳不包含 Excalidraw 大资源；独立 HTML 也不嵌入白板，请另外导出 `.excalidraw`。
+
 ## 浏览器离线副本
 
 服务器仍以现有文献目录和 JSON 为正本，不迁移数据库。库根目录 `.pwa-id` 是随机身份标记，结合库路径生成不透明缓存标识；只读库不能创建标记时使用当前服务进程的临时身份，不阻塞正常读取。
 
 启用 PWA 后，IndexedDB `easyread-offline` 保存正文/已确认笔记快照、文献摘要和缓存元数据；Cache Storage 保存版本化应用壳及按库隔离的相关阅读资源，不自动下载原 PDF。未提交修改使用 `pr-outbox-<library_id>-<paper_id>-<operation_id>` 独立 localStorage 记录，避免标签页间互相覆盖；服务端确认及本机快照落盘后才清除。清理浏览器数据仍可能丢失未同步修改，请保留服务端备份并留意存储告警。
+
+## 后台链接导入记录
+
+`.research-tasks/<id>.json` 中 `kind=import` 的记录保存已验证的原始输入/选项（`request`）、`request_id`、库身份、阶段、结果和重试关联。提交必须成功落盘才返回任务确认；重启后未结束任务标记为中断，不自动抓取或调用模型。任务 ID 按库作用域和请求 ID 确定，重复确认不会重新执行。`paper_id` 表示已经保存的文献，即使后续失败或取消也不会自动删除。
+
+`retry_of`/`retry_task_id` 关联手动重试；`retry_pdf=true` 的任务只重新安排已有文献的 PDF 生成。BabelDOC 状态增加可选 `model_id`，保留用户所选模型条目供刷新后的失败重试使用，`model` 仍是已解析的显示名称。
+
+## 模型条目的问答能力
+
+应用 `config.json` 的 `qa_cli.claude/codex` 仍作为共享默认值；可选的 `qa_model_policies` 按 `chat.models[].id` 保存 `{engine, settings}` 独立覆盖。没有覆盖即继承默认，不在启动时改写旧配置。保存模型列表时清理已删除或 CLI 类型改变的条目策略；仅改名称/型号则保留同一条目的策略。该字段不能通过通用配置保存接口写入，需使用问答能力专用接口。
+
+运行时 `_qa_model_id` 只用于明确的用户问答选择策略，不写入配置；翻译配置会移除此标记与活动问答权限并强制精简。模型卡片的名称、型号 ID 和问答能力是独立概念；空型号意味着跟随该 CLI 原生默认。
 
 ## paper.json
 
@@ -107,6 +133,8 @@ JSON 里 TeX 的反斜杠要写两个（`\\frac`）。`\f` `\b` `\t` `\n` `\r` �
 
 编辑的键：普通块是块 id，表/图题注是 `id#caption`，列表项是 `id#序号`。页面只通过 `/api/p/ID/ops` 发操作（`edit`、`note`、`note_del`、`paper_note`、`progress`），每个操作幂等、带时间戳，同一对象以较新的为准；服务端加锁、原子写、记日志。离线版导出的修改用 `easyread merge ID --from 导出.json` 并回。
 
+智慧标注在 `ai_annotations` 中保留 `source_quote_en` / `source_quote_zh` 与来源哈希，正式笔记通过 `ai_annotation_id` 关联。接受操作在读者写锁内用当前 `paper.json` 和 `reader.edits` 重新验证；有用户修订时不沿用原稿句子对齐。重定位优先当前译文，其次可靠原文；失败时保留已验证的来源哈希，不以近似文本替代。笔记正文、颜色、删除标记及用户更新时间不因来源刷新而被覆盖。AI 笔记的 `quote` 可含来源 Markdown/TeX，浏览器仅转换定位视图，不改写保存的摘录。
+
 ## item.json（只读）
 
 ```json
@@ -170,6 +198,25 @@ PDF 预处理独立单 worker；模型阶段沿用 `paper_concurrency`。预约�
 ## 为什么用 JSON 文件而不是数据库
 
 EasyRead 是个人工具：一个人、一台电脑、几十到几百篇论文。每篇一个文件夹、几个 JSON，好处是能直接看、能直接备份和同步（网盘、git 都行），agent 在对话里也能直接读写；按“谁写哪个文件”分开之后，也不需要数据库的并发控制。文献库列表每次扫描各文件夹生成，几百篇以内是毫秒级。浏览器 localStorage 只用来暂存还没写进文件的修改和缓存偏好，不是数据的正本。
+
+## 独立研究项目（1.6）
+
+- `<文献库>/workspace/<20位随机小写英文ID>/` 是原生 Agent 的实际 cwd，包含用户文件、README、AGENTS/CLAUDE 指令、`.git/`、`.beads/` 和可选 `latex-workspace/`。改显示名称不改变 ID 或目录。
+- `<文献库>/.research-workspaces/<ID>/project.json` 保存 `id/name/description/engine/created/updated/papers/initialization`，`papers` 只保存原文献 ID。本地与 SSH 远程项目均只保存文献引用，不复制正文、PDF、笔记或批注。远端 CLI 通过用户配置的完整开放 API/MCP 读取最新数据。
+- 同一私有元数据目录的 `sessions/journal.sqlite` 保存界面消息投影、追加事件和小型会话摘要（SQLite WAL）。首次读取一次性导入旧 `sessions/state.json`，保留原文件但不再更新；恢复时不要把该旧文件当成当前备份。备份应在停止工作后复制完整元数据目录或使用项目导出，不可漏掉尚未 checkpoint 的 WAL。
+- `sessions/native/{codex,claude}/` 仍保存私有原生状态，单独于可编辑工作目录。原生状态是续聊和 Goal 状态的正本，浏览器消息不能代替 native thread resume。
+- 会话摘要可保存 `reasoning_effort`（空/缺失表示继承 CLI 默认）及模型选择，仅在无活动工作的会话更新；原生 ID 和历史不因设置变化而更换。普通文件字号是本设备按库/项目隔离的 `editor-font-size` 偏好，默认 13px、范围 10–22px，不修改项目文件、论文阅读字号或 LaTeX 自己的字号。
+- Pi 的原生 v3 JSONL 包含聊天、系统、工具、`bashExecution`、自定义及摘要等记录。命令记录使用 `command/output`，不能按普通聊天的 `content` 校验。未知/损坏或半写记录只在受影响会话摘要标记 `native_sync_warning:{code,message}`，保留已保存历史、原生 ID 与同步跟踪，修复后读回确认；不自动改写原生文件。Pi 归档导入仅调整结构性头部并移除非便携 fork 来源，其他原生记录字节保持不变。
+- 界面消息使用稳定 `id`，事件使用单会话单调 `seq`，增量接口游标覆盖文本和状态/待回复变更。界面仅保存有界窗口，完整历史没有因分页被删除。待回复请求携带 `generation` 与原生请求 ID；重启/导入后的旧句柄标记 expired，不能作为有效运行通道重放。
+- 归档内部 `state/manifest.json` v2 保存完整项目级持久状态清单/校验值：对话、子会话、任务、文件历史、记忆与支持的 Codex SQLite 数据库。导入新项目保留原生 UUID，并迁移 cwd、原生目录和数据库中的路径/正文偏移。旧 v1 对话归档仍可读取。宿主认证/配置、环境快照、诊断日志、运行锁、可重建全局缓存和外部服务状态排除；未知布局/数据库 schema 明确报错，不静默丢弃。普通删除不是对 Git/原生数据库历史的安全擦除。
+- 浏览器草稿、选中文件/会话与面板比例按 `library_id + project_id` 隔离；浏览器草稿不是服务端文件的正本。写文件携带读取时的内容版本，冲突返回 409，用户可保留草稿另存副本。
+- `latex-workspace/.easyread-latex.json` 保存主文件、引擎及编译状态；输出、日志、源码快照位于 `.easyread-build/`。每次成功的 SyncTeX 构建在 PDF 旁保存 `.synctex.gz` 与 `.easyread-sync.json`（源码/PDF/映射哈希及页尺寸），供当前版本双向定位，陈旧版本拒绝映射。只有显式编译才运行 TeX。
+- 新问答轮次给用户消息、助手消息与工具事件添加共同的 `turn_id`，便于逐轮折叠显示；旧记录保留，不做强制迁移。
+- `.easyread.zip` 是带 `manifest.json`（`format=easyread-research-workspace`、`schema=1`）、`workspace/` 和项目会话 `state/` 的版本化 ZIP。导入生成新项目身份，保留引用 ID；不执行 hooks、Beads 配置或编译。完整文献库另行备份。
+
+SSH 远程项目在部署机的 `<文献库>/.remote-workspaces/registry.json` 保存服务器配置和项目引用（版本 1），目录权限 0700、写入的注册表权限 0600。服务器记录只包含连接参数/本地密钥路径及校验信息，不保存私钥内容、SSH 密码或远端模型认证。引用的 `remote.server_id` 绑定不可静默替换的目标；断线时仍保留引用。远端使用同样的 `workspace/<ID>` 与 `.research-workspaces/<ID>` 布局，实际文件和会话 journal 不在部署机复制一份。新远端项目标记 `paper_source=native_api`，关联 ID 清单另存为项目文件 `.easyread-papers.json`，不保存正文或 API 凭据。远端 CLI 使用用户原生配置中的完整开放 API/MCP；旧 `.easyread-paper-snapshots.json` 保留为用户数据，不自动注入为默认 MCP 来源。工作区归档不包含 SSH 注册表；导入始终分配新的本地项目，不从归档恢复执行目标。备份需要分别覆盖部署机引用和远端项目数据。
+
+安装、信任边界和依赖升级见[研究空间](research-workspaces.md)与[SSH 远程研究空间](remote-workspaces.md)。
 
 ## 研究工作区与画布批注
 

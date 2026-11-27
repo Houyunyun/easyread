@@ -1,6 +1,6 @@
 [project]
 name = "easyread"
-version = "1.5.0"
+version = "1.6.1"
 description = "EasyRead：把英文论文读成舒服的中文——后台翻译、对照原文、批注笔记、文献库"
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,6 +16,8 @@ dependencies = [
   "certifi>=2024.8.30",
   "tomli>=2; python_version < '3.11'",
   "fastembed>=0.7.1,<0.8",
+  "filelock>=3.15,<5",
+  "mcp>=1.26,<2",
 ]
 
 [project.optional-dependencies]

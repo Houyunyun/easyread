@@ -2,11 +2,11 @@
 
 [English](docker.en.md)
 
-默认镜像包含 **Claude Code、Codex CLI、Chromium、BabelDOC**。现在只需要一个容器、一个端口：阅读、授权码设置、CLI 登录与更新、Web Terminal 都在 EasyRead 内完成，不再有网关/终端 sidecar、第二个端口或浏览器账号密码弹窗。
+默认镜像包含 **Claude Code、Codex CLI、Pi Agent、Chromium、BabelDOC、Git、Beads/Dolt、三种 TeX 引擎与 MCP**。现在只需要一个容器、一个端口：阅读、授权码设置、CLI 登录与更新、Web Terminal 都在 EasyRead 内完成，不再有网关/终端 sidecar、第二个端口或浏览器账号密码弹窗。
 
 ## 启动
 
-需要 Docker Engine 24+、Compose v2，建议至少 4 GB 内存和 8 GB 可用磁盘。
+需要 Docker Engine 24+、Compose v2，建议至少 4 GB 内存；完整研究镜像含 TeX，构建请预留至少 20 GB 磁盘（镜像层缓存会额外占用）。[研究空间指南](research-workspaces.md)说明可信私有部署边界、原生依赖、版本开关与真实编译验证。
 
 ```bash
 git clone https://github.com/Jasaxion/easyread.git
@@ -15,7 +15,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-打开 **http://localhost:8765**。默认只发布本机端口，不要求用户名。第一次构建会下载 CLI、浏览器、PDF 依赖和布局模型；以后直接 `docker compose up -d`。
+打开 **http://localhost:8765**。默认只发布本机端口，不要求用户名。第一次构建会下载 CLI、浏览器、PDF 依赖、布局模型、Beads/Dolt 和 TeX，并执行真实依赖/编译烟测；以后直接 `docker compose up -d`。
 
 ## 访问授权码
 
@@ -46,13 +46,17 @@ EASYREAD_ACCESS_CODE=请换成自己的长随机授权码
 ssh -N -L 8765:127.0.0.1:8765 user@your-server
 ```
 
+阅读器问答等待模型期间每 10 秒发送一次心跳。反向代理应及时转发响应，并将上游空闲读取超时设为明显大于 10 秒；如果还设置了整个请求的时限，也要允许长回答。断流后先刷新查看原对话，不必立即重问。
+
 然后访问 localhost。公网或不可信网络请在外部使用 HTTPS 反向代理，保留 Host、Origin、Cookie、WebSocket Upgrade/Connection，关闭流式回答缓冲，并允许所需 PDF 上传大小（应用上限 200 MiB）。必须部署在域名根路径，`/terminal/` 也转发到同一个端口。此项目不再自动生成自签名证书；本机 HTTP 没有证书警告，但不提供传输加密。
 
 ## 设置内的 CLI 与终端
 
 打开 **设置 → CLI 与终端**：
 
-- Claude Code / Codex 卡片显示安装版本。
+- Claude Code / Codex / Pi Agent 卡片显示安装版本。Pi 缺失时可直接通过 npm 安装。
+- 安装/更新后不必关闭终端：点击 **重新检测**，或等待面板可见时约 15 秒自动刷新；切回页面也会检测。只更新 CLI 卡片，不重建终端 iframe。切走设置页或隐藏页面后停止轮询。此处检测的是 EasyRead 部署主机/容器，不是 SSH 研究工作区。
+- 版本查询失败会显示“已安装，但版本查询失败/超时”，不会误报未安装；检测请求失败时保留上次结果。版本号不代表已经登录模型服务。
 - 点击“登录”“登录状态”或“更新”，结果直接显示在下方内嵌终端。
 - 点击“打开终端”进入自由交互 shell；不需要打开其他网站或输入第二次密码。
 - 登录链接在自己的浏览器打开，按 CLI 提示完成授权和验证码粘贴。Codex 使用设备码登录，不需要公开 OAuth 回调端口。
@@ -66,8 +70,13 @@ easyread-cli login claude
 easyread-cli login codex
 easyread-cli auth-status claude
 easyread-cli auth-status codex
+easyread-cli install pi
+easyread-cli login pi             # Pi 内使用 /login、/model
+easyread-cli auth-status pi       # 检查原生默认服务商；也可加 --provider anthropic
 easyread-cli update all
 ```
+
+Pi 安装/更新使用 `npm install --global --ignore-scripts @earendil-works/pi-coding-agent@latest`（Node.js 22.19+）。首次构建默认 `PI_AGENT_VERSION=latest`，可在 `.env` 固定版本；Docker 缓存不会自动追踪 npm latest 变化，需要新版本时在终端更新。旧 CLI HOME 不会被重建镜像覆盖，升级后没有 Pi 时点击“安装”。Pi 登录状态只检查选定服务商且不刷新凭据、不输出密钥；没有默认服务商时给出配置说明。Pi 完整模式没有内置沙箱或逐工具审批，请只在可信私有环境使用。
 
 安装成功不代表已经登录；账号、地区、额度和模型能力仍由服务商决定。不会复制宿主机登录，也不会自动使用付费模型。CLI 更新请在模型/PDF 任务空闲时进行。
 

@@ -30,7 +30,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
     await page.goto(base + '/');
     await page.waitForFunction(() => PR.pwa?.shellReady && PR.lib?.loadStatus === 'ready', {timeout:45000});
     const install = await page.evaluate(async () => ({manifest: await (await fetch('/manifest.webmanifest')).json(), registration:!!(await navigator.serviceWorker.getRegistration('/'))}));
-    assert.equal(install.manifest.display,'standalone'); assert.ok(install.registration);
+    assert.equal(install.manifest.display,'fullscreen'); assert.ok(install.registration);
     const cdp = await context.newCDPSession(page);
     const eligibility = await cdp.send('Page.getInstallabilityErrors');
     assert.deepEqual(eligibility.installabilityErrors,[]);
@@ -65,7 +65,9 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
       for (const name of names) for (const req of await (await caches.open(name)).keys()) if (/\.pdf|\/pages\//.test(req.url)) return true;
       return false;
     }), false);
-    await page.getByRole('button',{name:'安装与离线阅读',exact:true}).click();
+    assert.equal(await page.locator('.pwa-button, .pwa-floating').count(),0);
+    // Library settings retain local PWA management even when server APIs are offline.
+    await page.locator('#settingsBtn').click();
     await page.getByRole('dialog',{name:'安装与离线阅读',exact:true}).waitFor();
     await page.screenshot({path:process.env.PWA_SCREENSHOT || '/tmp/easyread-pwa-desktop.png'});
     await page.setViewportSize({width:390,height:844});

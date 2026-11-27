@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..app.i18n import tr
 from .timing import stage
-from . import agent_cli, codebuddy_cli, codex_lean, netcheck, usage, opencode_cli, zcode_cli, qoder_cli
+from . import agent_cli, codebuddy_cli, codex_lean, netcheck, usage, opencode_cli, zcode_cli, qoder_cli, pi_cli
 from ..app.log import log
 
 
@@ -39,8 +39,9 @@ class Cancelled(RuntimeError):
 
 ENGINE_NAMES = {"claude": "Claude Code", "codex": "Codex CLI", "codebuddy": "CodeBuddy CLI", "opencode": "OpenCode CLI", "zcode": "ZCode CLI", **{k: v["name"] for k, v in agent_cli.SPECS.items()},
                 "openai": "API", "none": "不翻译"}  # i18n-ok 显示时用 engine_name()
+ENGINE_NAMES["pi"] = "Pi Agent"
 ENGINE_NAMES["qoder"] = "Qoder CN CLI"
-CLI_ENGINES = ("claude", "codex", "codebuddy", "opencode", "zcode", "qoder", *agent_cli.ENGINES)  # 本机 CLI：起子进程、用已登录的订阅
+CLI_ENGINES = ("claude", "codex", "codebuddy", "opencode", "zcode", "qoder", "pi", *agent_cli.ENGINES)  # 本机 CLI：起子进程、用已登录的订阅
 
 
 def engine_name(engine: str | None) -> str:
@@ -64,6 +65,8 @@ def run(cfg: dict, prompt: str, cwd: Path, images: list[Path] | None = None, can
 
 def _run(cfg: dict, prompt: str, cwd: Path, images: list[Path] | None, cancel: threading.Event | None, meter) -> str:
     engine = cfg.get("engine")
+    if engine == "pi":
+        return pi_cli.run(cfg["pi"], prompt, cwd, images or [], cancel, meter)
     if engine == "qoder":
         return qoder_cli.run(cfg["qoder"], prompt, cwd, images or [], cancel, meter)
     if engine == "opencode":
@@ -88,7 +91,7 @@ def image_mode(cfg: dict) -> str:
     engine = cfg.get("engine")
     if engine == "claude" or engine in agent_cli.ENGINES:
         return "claude"
-    if engine in ("codex", "codebuddy", "opencode", "zcode", "qoder") or (engine == "openai" and cfg["openai"].get("vision")):
+    if engine in ("codex", "codebuddy", "opencode", "zcode", "qoder", "pi") or (engine == "openai" and cfg["openai"].get("vision")):
         return "attached"
     return "text"
 
@@ -129,6 +132,8 @@ def cli_path(engine: str, c: dict) -> str | None:
         return zcode_cli.path(c)
     if engine == "qoder":
         return qoder_cli.path(c)
+    if engine == "pi":
+        return pi_cli.path(c)
     return agent_cli.path(engine, c)
 
 
@@ -184,12 +189,18 @@ def run_codex(c: dict, prompt: str, cwd: Path, images: list[Path], cancel=None, 
     if not exe:
         raise EngineError(tr("找不到 Codex 命令：{cmd}（先装好并登录 Codex CLI）", cmd=c.get("command") or "codex"))
     lean = codex_lean.args() if c.get("lean") else []
+    from . import codex_qa
+    qa_call = bool(c.get("_qa_policy") or c.get("_chat"))
     try:
         text, out = _codex_once(exe, c, prompt, cwd, images, cancel, lean)
     except EngineError as e:  # 配置覆盖不被认时 codex 直接退出、只写 stderr
+        if qa_call and codex_qa.sandbox_denied(e):
+            raise EngineError(codex_qa.sandbox_notice() + "\n" + str(e)) from None
         if not lean or not _CONFIG_ERR.search(str(e)):
             raise
         text, out = "", str(e)
+    if qa_call and not text and codex_qa.failed_file_tool(_json_lines(out)):
+        raise EngineError(codex_qa.sandbox_notice())
     if not text and lean and _CONFIG_ERR.search(out or ""):
         log.warning("Codex 不认关掉 MCP 的参数，照旧调用：%s", (out or "")[-300:])
         text, out = _codex_once(exe, c, prompt, cwd, images, cancel, [])
@@ -198,6 +209,10 @@ def run_codex(c: dict, prompt: str, cwd: Path, images: list[Path], cancel=None, 
         for e in events:
             if e.get("type") == "turn.completed":
                 meter.add(**usage.from_codex(e))
+    if qa_call and codex_qa.failed_file_tool(events):
+        if not text:
+            raise EngineError(codex_qa.sandbox_notice())
+        text += "\n\n> " + codex_qa.sandbox_notice()
     if not text:
         errs = [str(e.get("message") or (e.get("error") or {}).get("message") or "") for e in events if e.get("type") in ("error", "turn.failed")]
         raise EngineError(tr("Codex 没有给出结果：{msg}", msg=(next((m for m in reversed(errs) if m), "") or (out or "")[-300:])))
@@ -217,7 +232,8 @@ def option_unknown(err) -> bool:
 def for_translation(cfg: dict) -> dict:
     """翻译精简配置；问答在 chat_tools.for_chat 中附加只读研究工具。"""
     out = dict(cfg)
-    for e in ("claude", "codex"):
+    out.pop("_qa_model_id", None)
+    for e in ("claude", "codex", "pi"):
         if isinstance(cfg.get(e), dict):
             out[e] = {**{k: v for k, v in cfg[e].items() if not k.startswith("_qa_") and k != "_chat"}, "lean": True}
     return out

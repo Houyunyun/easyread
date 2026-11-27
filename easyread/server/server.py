@@ -21,13 +21,15 @@ from ..translate import langs
 from ..library import citations, trash
 from . import settings_api, library_api, jobs_api, paper_api, research_api, wsock, network, access_routes, qa_cli_api
 from .access import Access
-from . import public_routes, pwa, static_files
+from . import public_routes, pwa, static_files, import_routes, workspaces_api, tabs_mode
+from .import_flow import finish_import
 from .public_api import PublicAPI
 from .terminal import Terminals
 from .babeldoc_api import BabelDocJobs
 from ..app.log import log, tail
 from ..bulk import api as bulk_api
 from .jobs import Jobs
+from .task_notices import Notices
 from ..library.library import Library, sha256_bytes
 from ..app.i18n import tr
 from ..library.store import now_iso
@@ -49,14 +51,17 @@ class App:
     def __init__(self, cfg: dict):
         self.access = Access((config.library_dir(cfg) if config.temp_library() else config.HOME) / ".access.json")
         self.terminals = Terminals(self.access)
-        self.access.changed = self.terminals.close
+        self.access.changed = lambda: (self.terminals.close(), workspaces_api.revoke(self))
         self.lib = Library(config.library_dir(cfg))
-        self.jobs = Jobs(self.lib)
-        self.babeldoc = BabelDocJobs()
+        self.notices = Notices(self.lib.root)
+        self.jobs = Jobs(self.lib, observer=self.notices.observe)
+        self.babeldoc = BabelDocJobs(observer=self.notices.observe)
         self.token = os.urandom(12).hex()
         self.location = library_api.LibraryLocation(self)
         self.public_api = PublicAPI(self, cfg)
+        self.workspaces = None  # Independent projects initialize lazily.
         research_api.recover(self)
+        self.import_tasks = None  # Started lazily for browser URL imports.
         self.presence = None  # presence.Presence，serve() 里设
 
 
@@ -138,24 +143,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def _import_result(self, ws, fresh, translate_after, scope, read=False, model="", target="", translation_extra="", citation=None):
-        # A failed first preparation still leaves a library entry. Re-importing
-        # that PDF must retry preparation instead of silently skipping it.
-        paper = ws.load("paper") or {}
-        active = (ws.load("job") or {}).get("state") in ("queued", "running")
-        queued = fresh or (not paper.get("meta", {}).get("pages") and not active)
-        if queued:
-            if translate_after and not read:
-                langs.remember(ws, target)  # 导入框里选的译文语言
-            if paper.get("meta", {}).get("source_type") == "web":
-                scope = "all"
-            self.app.jobs.enqueue(ws, translate_after=translate_after, scope=scope, read=read, model=model, translation_extra=translation_extra)
-        result = {"id": ws.id, "new": fresh, "queued": queued}
-        if citation:
-            try:
-                citations.link_reference(self.app.lib, citation[0], citation[1], citation[2], ws.id)
-            except (ValueError, OSError) as e:
-                result["citation_error"] = str(e)
-        return self._json(200, result)
+        return self._json(200, finish_import(self.app, ws, fresh, translate_after, scope, read, model, target, translation_extra, citation))
 
     # ---------- GET ----------
     def do_HEAD(self):
@@ -183,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = unquote(url.path)
         app, lib = self.app, self.app.lib
-        if pwa.get(self, path) or access_routes.get(self, path) or qa_cli_api.handle(self):
+        if pwa.get(self, path) or access_routes.get(self, path) or import_routes.get(self, path) or qa_cli_api.handle(self) or tabs_mode.get(self, path) or workspaces_api.handle(self):
             return
         research = research_api.get(app, path + ("?" + url.query if url.query else ""))
         if research is not None:
@@ -242,6 +230,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, app.babeldoc.status(ws))
                 if len(parts) == 7:
                     return self._file(app.babeldoc.file(ws, parts[5], parts[6]), ctype="application/pdf")
+            if action == "whiteboard" and len(parts) == 5:
+                from ..library import whiteboard
+                board = whiteboard.load(ws)
+                preview = whiteboard.preview_info(ws, board, f"/api/p/{quote(ws.id)}/whiteboard/image")
+                return self._json(200, {"board": board, "library_id": pwa.library_id(lib), "preview": preview})
+            if action == "whiteboard" and len(parts) == 6 and parts[5] == "image":
+                from ..library import whiteboard
+                status, data = whiteboard.preview(ws, parse_qs(url.query).get("revision", [None])[0])
+                return self._send(200, data, "image/png") if status == 200 else self._json(status, data)
             if action == "citations":
                 return self._json(200, citations.graph_for(lib, ws.id))
             if action == "state":
@@ -366,11 +363,16 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         app, lib = self.app, self.app.lib
 
-        if access_routes.post(self, path) or qa_cli_api.handle(self):
+        if access_routes.post(self, path) or import_routes.post(self, path) or qa_cli_api.handle(self) or workspaces_api.handle(self):
             return
         if research_api.matches(path):
             result = research_api.post(app, path, q, self._body())
             return self._json(200, result)
+        if path == "/api/library/ask":
+            from ..chat.images import MAX_REQUEST
+            if not 0 <= int(self.headers.get("Content-Length", "0")) <= MAX_REQUEST:
+                self.close_connection = True
+                return self._json(413, {"error": "JSON request too large"})
         if path in library_api.POST:
             return self._json(200, library_api.post(app, path, json.loads(self._body() or b"{}")))
         if path in jobs_api.POST:  # 一键停止翻译
@@ -409,6 +411,17 @@ class Handler(BaseHTTPRequestHandler):
             ws = lib.ws(parts[3]) if len(parts) > 4 else None
             if not ws:
                 return self._json(404, {"error": tr("没有这篇论文")})
+            if parts[4] == "whiteboard" and len(parts) == 5:
+                from ..library import whiteboard
+                size = int(self.headers.get("Content-Length", "0"))
+                if size < 0 or size > whiteboard.MAX_BYTES + 65536:
+                    self.close_connection = True
+                    return self._json(413, {"error": "Whiteboard request too large"})
+                body = json.loads(self._body() or b"{}")
+                if not isinstance(body, dict) or body.get("library_id") != pwa.library_id(lib):
+                    return self._json(409, {"error": "whiteboard_library_changed"})
+                status, result = whiteboard.update(ws, body)
+                return self._json(status, result)
             if parts[4] in ("citation-import", "citation-import-pdf"):
                 if parts[4] == "citation-import":
                     body = json.loads(self._body() or b"{}")

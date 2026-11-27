@@ -6,6 +6,10 @@
 
   /* [id, 名字, 默认开关, 说明] */
   PR.FEATURES = [
+    ["task_notifications", PR.t("显示通知胶囊"), true, PR.t("汇总进行中和近期结束的任务；关闭只隐藏胶囊，不停止任务或清除通知")],
+    ["multi_tabs", PR.t("多标签阅读"), true, PR.t("在同一窗口用标签管理文献库、论文和研究项目")],
+    ["whiteboard", PR.t("白板"), true, PR.t("按需创建论文白板，绘图、导入导出及引用正文笔记")],
+    ["ipad_ink", PR.t("iPad 手写优化"), true, PR.t("仅在 iPad Safari 优化笔迹预览与手指拖动；关闭后使用原行为，下次手势生效")],
     ["offline_reading", PR.t("自动保存离线正文"), true, PR.t("保存最近阅读的正文和笔记，不下载原 PDF；可在离线管理中清理")],
     ["research", PR.t("研究"), true, PR.t("阅读页的研究面板、侧栏入口和研究快捷键")],
     ["chat", PR.t("问 AI"), true, PR.t("阅读页右侧边读边问；段落操作条、选中文字、笔记卡片上的“问 AI”")],
@@ -27,13 +31,14 @@
     ["pages", PR.t("原页面板"), "o", PR.t("面板"), "pages"], ["pagePrev", PR.t("原页上一页"), "[", PR.t("面板"), "pages"], ["pageNext", PR.t("原页下一页"), "]", PR.t("面板"), "pages"],
     ["note", PR.t("给当前段写笔记"), "n", PR.t("当前段")], ["question", PR.t("给当前段提问"), "q", PR.t("当前段")],
     ["en", PR.t("展开这段英文"), "y", PR.t("当前段"), "en"], ["edit", PR.t("改译文"), "e", PR.t("当前段"), "edit"],
+    ["whiteboardInsert", PR.t("插入到白板"), "v", PR.t("当前段"), "whiteboard"],
     ["redo", PR.t("让模型重译这段"), "", PR.t("当前段"), "retranslate"],
     ["page", PR.t("看这段的原页"), "p", PR.t("当前段"), "pages"], ["copy", PR.t("复制这段译文"), "c", PR.t("当前段")],
   ];
   const DEF_KEYS = Object.fromEntries(PR.KEY_ACTIONS.map(([id, , k]) => [id, k]));
   const DEF_FEATURES = Object.fromEntries(PR.FEATURES.map(([id, , on]) => [id, on]));
   const avoidInkKeyConflicts = keys => {
-    for (const id of ["inkToggle", "inkEraser", "stickerToggle"]) {
+    for (const id of ["whiteboardInsert", "inkToggle", "inkEraser", "stickerToggle"]) {
       if (keys[id] && Object.entries(keys).some(([other, key]) => other !== id && key === keys[id])) keys[id] = "";
     }
     return keys;
@@ -72,9 +77,26 @@
   };
   PR.defaultKeys = () => Object.assign({}, DEF_KEYS);
 
+  // Sibling frames/tabs receive changes without echoing storage writes or POSTs.
+  window.addEventListener?.("storage", event => {
+    if (event.key !== "easyread-ui" && event.key !== null) return;
+    try {
+      const next = event.key === null ? {} : JSON.parse(event.newValue || "{}");
+      if (!next || typeof next !== "object" || Array.isArray(next)) return;
+      const features = Object.assign({}, DEF_FEATURES, next.features || {});
+      if (JSON.stringify(features) === JSON.stringify(PR.features) && (next.keys_on !== false) === PR.keysOn) return;
+      PR.features = features; PR.keysOn = next.keys_on !== false;
+      PR.emit && PR.emit("ui-changed");
+    } catch (_) { /* Ignore a malformed preference cache. */ }
+  });
+
   /* 服务端 prefs 到了之后以它为准 */
   PR.useServerUi = function (p) {
+    const cached = PR.ls.get("easyread-ui", {});
+    // A slow initial prefs read must not overwrite a newer local/tab preference.
+    const ui = p._uiAtLoad !== undefined && p._uiAtLoad !== JSON.stringify(cached) ? cached : p.ui || {};
     const keys = p.keys ? Object.fromEntries(Object.entries(p.keys).filter(([, v]) => v !== null)) : null;
-    PR.applyUi({ features: (p.ui || {}).features || PR.features, keys_on: (p.ui || {}).keys_on, keys: keys ? Object.assign({}, DEF_KEYS, keys) : PR.keymap }, false);
+    PR.applyUi({ features: ui.features || PR.features, keys_on: ui.keys_on, keys: keys ? Object.assign({}, DEF_KEYS, keys) : PR.keymap }, false);
+    PR.emit && PR.emit("server-ui-ready");
   };
 })(window.PR);

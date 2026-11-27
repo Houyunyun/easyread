@@ -7,17 +7,19 @@
   "use strict";
   const S = (PR.state = { paper: null, discussion: { entries: [] }, reader: {}, layout: {}, item: {}, job: {}, images: {}, versions: {}, engine: "none" });
   let mode = "server";
-  let serverReader = null;
+  let serverReader = null, readerBase = null, polling = false;
   let outbox = [], persistedOutbox = [];
   let outboxKey = "";
   let storageFailed = false;
   let flushing = false, retryMs = 1500, retryT = null, flushT = null;
-  let flushPromise = null;
+  let flushPromise = null, flushOptions = null;
+  const ipad = () => PR.ipadRuntime?.enabled() === true;
+  const inputBusy = () => PR.ipadRuntime?.busy() === true;
   const client = PR.uid("c");
   PR.pid = decodeURIComponent((location.pathname.match(/\/read\/([^/]+)/) || [])[1] || "");
   const base = () => "/api/p/" + PR.pid;
 
-  PR.store = { get mode() { return mode; }, get pending() { return outbox.length; } };
+  PR.store = { get mode() { return mode; }, get pending() { return outbox.length; }, inputBusy };
 
   /* ---------- 和 Python store.apply_ops 同一套规则 ---------- */
   function applyOps(reader, ops) {
@@ -78,13 +80,14 @@
     return reader;
   }
 
-  function rebuildReader() { S.reader = applyOps(JSON.parse(JSON.stringify(serverReader || {})), outbox); }
+  function rebuildReader() { S.reader = applyOps(JSON.parse(JSON.stringify(serverReader || {})), outbox); readerBase = serverReader; }
   function storageWarning() { setStatus("error", PR.t("浏览器存储已满，修改只在内存里，请尽快导出")); }
   function saveOutbox() {
-    storageFailed = !(PR.pwa?.scope ? PR.pwa.persistOutbox(PR.pid, outbox) : PR.ls.set(outboxKey, outbox)) && outbox.length > 0;
+    const delta = ipad() && PR.pwa?.scope && PR.pwa.persistOutboxDelta;
+    storageFailed = !(delta ? PR.pwa.persistOutboxDelta(PR.pid, outbox, persistedOutbox) : PR.pwa?.scope ? PR.pwa.persistOutbox(PR.pid, outbox) : PR.ls.set(outboxKey, outbox)) && outbox.length > 0;
     if (storageFailed) storageWarning();
     else if (PR.pwa?.scope) {
-      PR.pwa.ack(PR.pid, persistedOutbox.filter(op => !outbox.includes(op)));
+      if (!delta) PR.pwa.ack(PR.pid, persistedOutbox.filter(op => !outbox.includes(op)));
       persistedOutbox = outbox.slice();
     }
   }
@@ -92,8 +95,24 @@
   function statusIdle() {
     if (storageFailed) { storageWarning(); return; }
     if (mode === "static") setStatus("local", outbox.length ? PR.t("存在本浏览器") : PR.t("离线版"));
-    else if (PR.pwa?.offline) setStatus("offline", PR.t("离线阅读；修改将暂存在本设备"));
+    else if (PR.pwa?.blocked) setStatus("error", PR.t("请重新授权后同步修改"));
+    else if (PR.connection?.offline || PR.pwa?.offline) setStatus("offline", PR.t("离线阅读；修改将暂存在本设备"));
+    else if (PR.pwa?.cachedReader) setStatus("retry", PR.t("暂时显示本机副本，正在恢复服务器状态"));
     else setStatus("saved", PR.t("已保存"));
+  }
+  function syncFailure(error) {
+    if (storageFailed) return storageWarning();
+    if (PR.pwa?.blocked || error.status === 401 || error.status === 403) return setStatus("error", PR.t("请重新授权后同步修改"));
+    const disconnected = PR.connection?.offline || PR.pwa?.offline;
+    if (outbox.length) setStatus(disconnected ? "offline" : "retry", PR.t("同步未完成，{n} 条修改保留在本设备并将重试", {n: outbox.length}));
+    else setStatus(disconnected ? "offline" : "retry", disconnected ? PR.t("暂时无法连接服务器；已加载内容仍可阅读") : PR.t("刷新暂未完成，正在重试；已加载内容仍可阅读"));
+  }
+  async function readJSON(url, options) {
+    if (PR.pwa && !options) return PR.pwa.json(url);
+    if (PR.connection) return PR.connection.json(url, options);
+    const response = await fetch(url, {cache: "no-store", ...options});
+    if (!response.ok) throw Object.assign(new Error(PR.t("请求失败 {status}", {status: response.status})), {http: true, status: response.status});
+    return response.json();
   }
 
   /* 页面调用这个提交修改 */
@@ -119,7 +138,11 @@
     if (op.op === "progress" || op.op === "paper_note") outbox = outbox.filter((o) => o.op !== op.op);
     outbox.push(op);
     saveOutbox();
-    rebuildReader();
+    if (ipad() && readerBase === serverReader && ["ink", "ink_del"].includes(op.op)) applyOps(S.reader, [op]);
+    else if (ipad() && readerBase === serverReader && op.op === "progress")
+      S.reader.progress = applyOps({progress: JSON.parse(JSON.stringify(serverReader?.progress || {}))}, [op]).progress;
+    else rebuildReader();
+    if (ipad() && ["ink", "ink_del"].includes(op.op)) PR.ipadRuntime.mark();
     const changed = noteId ? [previous, S.reader.notes?.[noteId]].filter(Boolean) : [];
     if (changed.length && changed.every(n => n.kind === "highlight" && n.anchor && !n.parts?.length)) {
       PR.emit("reader", { ...op, highlightBlocks: [...new Set(changed.map(n => n.anchor))] });
@@ -128,12 +151,13 @@
     else statusIdle();
   };
 
-  function scheduleFlush(ms) { clearTimeout(flushT); flushT = setTimeout(flush, ms); }
+  function scheduleFlush(ms) { clearTimeout(flushT); flushT = setTimeout(() => { if (inputBusy()) scheduleFlush(120); else flush(); }, ms); }
 
   function flush(opts) {
-    if (flushPromise) return flushPromise;
+    if (flushPromise) { if (opts?.immediate) flushOptions.immediate = true; return flushPromise; }
     if (mode !== "server" || !outbox.length) return Promise.resolve(true);
-    flushPromise = sendBatch(opts).finally(() => { flushPromise = null; });
+    flushOptions = {...opts};
+    flushPromise = sendBatch(flushOptions).finally(() => { flushPromise = null; flushOptions = null; });
     return flushPromise;
   }
 
@@ -141,38 +165,45 @@
     flushing = true;
     const batch = outbox.slice();
     try {
+      if (ipad()) await PR.ipadRuntime.wait(opts);
       if (PR.pwa?.blocked) throw new Error(PR.t("请重新授权后同步修改"));
       if (PR.pwa && !PR.token) await reloadToken();
-      const r = await fetch(base() + "/ops", {
+      const res = await readJSON(base() + "/ops", {
         method: "POST", headers: { "Content-Type": "application/json", "X-Token": PR.token || "" },
         body: JSON.stringify({ ops: batch, client }),
         keepalive: !!(opts && opts.keepalive) || batch.every(o => o.op === "progress"),
       });
-      if (r.status === 403) { await reloadToken(); throw new Error("token"); }
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
-      const res = await r.json();
-      serverReader = applyOps(JSON.parse(JSON.stringify(serverReader || {})), batch);
-      serverReader.rev = res.rev;
+      if (ipad()) await PR.ipadRuntime.wait(opts);
+      if (!(ipad() && PR.pwa?.scope)) {
+        serverReader = applyOps(JSON.parse(JSON.stringify(serverReader || {})), batch); serverReader.rev = res.rev;
+      }
       // 只认 reader 的新版本：paper / layout 等要由轮询去取内容，这里提前记上版本号，轮询就以为没变、不再重画
       if (res.versions && res.versions.reader) S.versions.reader = res.versions.reader;
       // Fetch the complete acknowledged state, including writes from other tabs.
       // Persist it BEFORE dropping the durable outbox; retries remain idempotent.
       if (PR.pwa?.scope) {
         const confirmed = await PR.pwa.json(base() + "/part/reader");
-        serverReader = confirmed.data;
-        S.versions.reader = confirmed.version;
-        await PR.pwa.save(PR.pid, {...S, reader: serverReader});
+        if (ipad()) await PR.ipadRuntime.wait(opts);
+        else { serverReader = confirmed.data; S.versions.reader = confirmed.version; }
+        await PR.pwa.save(PR.pid, {...S, reader: confirmed.data});
+        if (ipad()) await PR.ipadRuntime.wait(opts);
+        serverReader = confirmed.data; S.versions.reader = confirmed.version;
       }
-      PR.pwa?.ack(PR.pid, batch);
-      outbox = outbox.filter((o) => !batch.includes(o));
+      PR.pwa?.ack(PR.pid, batch); // Includes partially persisted keys not yet in persistedOutbox.
+      const sent = ipad() ? new Set(batch) : null;
+      outbox = outbox.filter(o => sent ? !sent.has(o) : !batch.includes(o));
       saveOutbox();
       rebuildReader();
+      // A saved translation edit can rebase AI anchors in the acknowledged
+      // snapshot. Its version is already current, so polling alone won't repaint.
+      if (batch.some(o => o.op === "edit" || (o.op === "note" && o.note?.ai_annotation_id)) && PR.pwa?.scope)
+        PR.emit("reader", { op: "source-anchor-refresh" });
       retryMs = 1500;
       if (outbox.length) scheduleFlush(50); else statusIdle();
       return true;
     } catch (e) {
-      if (storageFailed) storageWarning();
-      else setStatus("offline", PR.t("未连上本地服务，{n} 条修改暂存在浏览器", { n: outbox.length }));
+      if (e.status === 403) await reloadToken();
+      syncFailure(e);
       clearTimeout(retryT);
       retryT = setTimeout(flush, retryMs);
       retryMs = Math.min(retryMs * 2, 15000);
@@ -195,18 +226,21 @@
         body: JSON.stringify({ ops: outbox.slice(), client }),
       }).then(r => r.ok).catch(() => false);
     }
+    if (flushOptions) flushOptions.immediate = true;
     if (flushPromise && !await flushPromise) return false;
     // Desktop close waits for this promise; large image notes must use a normal
     // request. Keepalive has a small body quota and is only needed on page leave.
-    while (outbox.length) if (!await flush({ keepalive: !!opts.leaving })) return false;
+    while (outbox.length) if (!await flush({ keepalive: !!opts.leaving, immediate: true })) return false;
     return true;
   };
 
   async function reloadToken() {
     try {
-      const data = PR.pwa ? await PR.pwa.json(base() + "/state") : await (await fetch(base() + "/state", { cache: "no-store" })).json();
+      const data = await readJSON(base() + "/state");
       PR.token = data.token;
-    } catch (e) { /* 下次重试 */ }
+      S.engine = data.engine || "none";
+      return true;
+    } catch (e) { return false; } // Keep the cached reader and retry on the next poll.
   }
 
   /* ---------- 载入 ---------- */
@@ -222,13 +256,9 @@
       if (!PR.pid) throw new Error(PR.t("地址里没有论文 id"));
       let d;
       if (PR.pwa) d = await PR.pwa.loadReader(PR.pid);
-      else {
-        const r = await fetch(base() + "/state", { cache: "no-store" });
-        if (!r.ok) throw new Error(r.status === 404 ? PR.t("文献库里没有这篇论文") : PR.t("读取数据失败：{status}", { status: r.status }));
-        d = await r.json();
-      }
+      else d = await readJSON(base() + "/state");
       PR.token = d.token;
-      Object.assign(S, { paper: d.paper, web_snapshot: d.web_snapshot || "", discussion: d.discussion, layout: d.layout || {}, item: d.item || {}, job: d.job || {}, versions: d.versions, engine: d.engine,
+      Object.assign(S, { library_id: d.library_id || PR.pwa?.scope || "", paper: d.paper, web_snapshot: d.web_snapshot || "", discussion: d.discussion, layout: d.layout || {}, item: d.item || {}, job: d.job || {}, versions: d.versions, engine: d.engine,
         figure_images_enabled: d.figure_images_enabled === true });
       serverReader = d.reader || {};
     }
@@ -252,27 +282,41 @@
 
   /* ---------- 轮询：翻译方追加讨论/译文、后台翻译进度、另一个标签页改了笔记 ---------- */
   async function poll() {
-    if (mode !== "server" || document.hidden) return;
-    let v;
-    try {
-      v = PR.pwa ? await PR.pwa.json(base() + "/versions") : await (await fetch(base() + "/versions", { cache: "no-store" })).json();
-      if (PR.store.status === "offline") { if (!PR.token) await reloadToken(); flush(); if (!outbox.length) statusIdle(); }
-    } catch (e) {
-      if (!outbox.length) setStatus("offline", PR.t("未连上本地服务（只读）"));
-      return;
-    }
+    const optimized = ipad();
+    if (mode !== "server" || polling || document.hidden || PR.isPageActive?.() === false || (optimized && inputBusy())) return;
+    polling = true;
+    try { await pollChanges(optimized); }
+    catch (error) { if (!outbox.length) syncFailure(error); }
+    finally { polling = false; }
+  }
+  async function pollChanges(optimized) {
+    if (PR.pwa?.cachedReader && !await reloadToken()) { syncFailure({}); return; }
+    const v = await readJSON(base() + "/versions");
+    if (optimized && inputBusy()) return;
     const changed = [];
     for (const name of ["paper", "discussion", "layout", "reader", "job", "item"]) if (v[name] && v[name] !== S.versions[name]) changed.push(name);
     if (typeof v.auto_translate_pending === "boolean" && v.auto_translate_pending !== !!S.job.auto_translate_pending && !changed.includes("job")) changed.push("job");
     const imagesChanged = S.figure_images_enabled !== (v.figure_images_enabled === true);
-    S.figure_images_enabled = v.figure_images_enabled === true;
-    if (!changed.length) { if (imagesChanged) PR.emit("figure-images-setting"); return; }
-    for (const name of changed) {
-      if (name === "reader" && (flushing || outbox.length)) continue; // 自己正在写，等写完
-      const d = await (await fetch(base() + "/part/" + name, { cache: "no-store" })).json();
+    if (!optimized || !changed.length) S.figure_images_enabled = v.figure_images_enabled === true;
+    if (!changed.length) { pollRecovered(); if (imagesChanged) PR.emit("figure-images-setting"); return; }
+    const staged = [];
+    const apply = (name, d) => {
       S.versions[name] = d.version;
       if (name === "reader") { serverReader = d.data; rebuildReader(); } else S[name] = d.data || {};
+    };
+    for (const name of changed) {
+      if (name === "reader" && (flushing || outbox.length)) continue; // 自己正在写，等写完
+      staged.push([name, await readJSON(base() + "/part/" + name)]);
     }
+    if (optimized) await PR.ipadRuntime.wait();
+    changed.length = 0;
+    for (const [name, d] of staged) {
+      if (name === "reader" && (flushing || outbox.length || (d.data?.rev || 0) < (serverReader?.rev || 0))) continue;
+      apply(name, d); changed.push(name);
+    }
+    S.figure_images_enabled = v.figure_images_enabled === true;
+    pollRecovered();
+    if (!changed.length) { if (imagesChanged) PR.emit("figure-images-setting"); return; }
     if (changed.includes("paper") || changed.includes("item")) {
       const ov = (S.item || {}).meta_override || {};
       for (const [k, val] of Object.entries(ov)) if (val) S.paper.meta[k] = val;
@@ -284,11 +328,16 @@
     PR.emit("remote", changed);
     if (imagesChanged) PR.emit("figure-images-setting");
   }
+  function pollRecovered() {
+    if (!["offline", "retry", "error"].includes(PR.store.status)) return;
+    if (!PR.token) void reloadToken();
+    if (outbox.length) void flush(); else statusIdle();
+  }
   PR.poll = poll;
   PR.startPolling = function () {
     if (mode !== "server") return;
     setInterval(poll, 2500);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+    ["visibilitychange", "easyread:visibility"].forEach(event => document.addEventListener(event, () => { if (!document.hidden) poll(); }));
     window.addEventListener("focus", poll);
     window.addEventListener("online", flush);
   };
@@ -301,7 +350,7 @@
     }
     if (mode !== "server" || !outbox.length) return;
     if (outbox.some((o) => o.op !== "progress")) { flush(); e.preventDefault(); e.returnValue = ""; return; }
-    flush({ keepalive: true });  // 只有读到哪儿没存：不拦着人走，但别丢
+    flush({ keepalive: true, immediate: true });  // 只有读到哪儿没存：不拦着人走，但别丢
   });
 
   /* 让模型做事（回答问题、重译一段）：交给服务的小任务队列 */

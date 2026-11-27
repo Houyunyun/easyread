@@ -3,16 +3,28 @@
   "use strict";
   if (location.protocol === "file:" || window.easyreadDesktop || document.getElementById("pr-data")) return;
   const pwa = PR.pwa;
-  let prompt, dialog, message, list, install;
-  const installed = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone;
-  window.addEventListener("beforeinstallprompt", event => { event.preventDefault(); prompt = event; });
-  window.addEventListener("appinstalled", () => { prompt = null; if (install) install.hidden = true; });
+  let prompt, dialog, message, list, install, installStatus, diagnostics;
+  // Window appearance is not evidence that Android installed a WebAPK package.
+  const inAppWindow = () => matchMedia("(display-mode: standalone), (display-mode: fullscreen)").matches || navigator.standalone;
+  function installState() {
+    if (installStatus) installStatus.textContent = prompt
+      ? PR.t("当前浏览器可显示安装弹窗。")
+      : PR.t("当前浏览器暂未提供安装弹窗，请按页面说明从浏览器菜单安装。");
+    if (diagnostics) diagnostics.textContent = PR.t("访问来源：{origin}\n安全连接：{secure}\n当前窗口：{mode}\n离线服务：{worker}", {
+      origin: location.origin, secure: window.isSecureContext ? PR.t("是") : PR.t("否"),
+      mode: inAppWindow() ? PR.t("独立应用窗口") : PR.t("浏览器窗口"),
+      worker: navigator.serviceWorker?.controller ? PR.t("已接管页面") : PR.t("尚未接管页面")
+    });
+  }
+  window.addEventListener("beforeinstallprompt", event => { event.preventDefault(); prompt = event; installState(); });
+  window.addEventListener("appinstalled", () => { prompt = null; installState(); });
   async function render() {
     if (!dialog?.open || !pwa) return;
+    installState();
     list.replaceChildren();
     const entries = await pwa.entries();
     const estimate = await navigator.storage?.estimate?.().catch(() => ({})) || {};
-    message.textContent = pwa.error || pwa.progress || (pwa.blocked ? PR.t("请重新授权后同步修改") : pwa.offline ? PR.t("离线阅读；修改将暂存在本设备") : pwa.shellReady ? PR.t("应用已可离线启动") : PR.t("正在准备离线应用，请保持联网…"));
+    message.textContent = pwa.error || pwa.downloadError || pwa.progress || (pwa.blocked ? PR.t("请重新授权后同步修改") : pwa.offline ? PR.t("离线阅读；修改将暂存在本设备") : pwa.updateWaiting ? PR.t("应用更新已准备好，保存笔记后关闭所有窗口再打开") : pwa.shellReady ? PR.t("应用已可离线启动") : PR.t("正在准备离线应用，请保持联网…"));
     const usage = document.getElementById("pwaUsage");
     usage.textContent = PR.t("离线正文与资源：{size} MB；站点总占用约 {total} MB", {size: (entries.reduce((n,p) => n+p.bytes, 0)/1048576).toFixed(1), total: ((estimate.usage || 0)/1048576).toFixed(1)});
     if (!entries.length) list.append(PR.el("p", {text: PR.t("还没有离线文献。联网打开正文即可自动保存。") }));
@@ -29,7 +41,7 @@
     }
   }
   async function run(action) {
-    try { pwa.error = ""; await action(); } catch (error) { pwa.error = error.message; }
+    try { pwa.error = ""; await action(); } catch (error) { if (!pwa.downloadError && error.name !== "AbortError") pwa.error = error.message; }
     await render();
   }
   function open() {
@@ -43,12 +55,20 @@
           ? PR.t("在浏览器分享菜单选择“添加到主屏幕”，并以网页 App 打开。旧版 iOS 或菜单没有此项时请使用 Safari。安装后请在应用内重新检查离线文献。")
           : PR.t("在 Chrome 或 Edge 菜单中选择“安装应用”。若只提供网页快捷方式，请换用支持独立应用的浏览器版本。安装后从应用图标打开。 ");
       dialog.append(PR.el("p", {text: hint}));
-      install = PR.el("button", {class: "btn accent", text: PR.t("安装应用"), type: "button"});
-      install.hidden = installed();
+      install = PR.el("button", {id: "pwaInstall", class: "btn accent", text: PR.t("安装到此设备"), type: "button", "aria-describedby": "pwaInstallStatus"});
+      installStatus = PR.el("p", {id: "pwaInstallStatus", class: "hint", role: "status"});
       install.onclick = async () => {
-        if (prompt) { const event = prompt; prompt = null; await event.prompt(); await event.userChoice; }
-        else PR.toast(hint);
-      }; dialog.append(install);
+        if (install.disabled) return;
+        if (!prompt) { installState(); PR.toast(installStatus.textContent + " " + hint); return; }
+        const event = prompt; prompt = null; install.disabled = true;
+        try { await event.prompt(); await event.userChoice; }
+        catch (_) { PR.toast(PR.t("无法打开安装弹窗，请从浏览器菜单安装。")); }
+        finally { install.disabled = false; installState(); }
+      }; dialog.append(install, installStatus);
+      diagnostics = PR.el("p", {class: "pwa-diagnostics"}); dialog.append(diagnostics);
+      dialog.append(PR.el("p", {class: "hint", text: PR.t("Android 的 WebAPK 应能在系统“设置 → 应用”中找到并卸载；仅能删除图标可能只是快捷方式。网页无法确认系统安装包，请检查 Chrome、Google Play 服务及设备策略。") }));
+      dialog.append(PR.el("p", {class: "hint", text: PR.t("独立窗口不代表独立数据沙盒。Android WebAPK 仍使用 Chrome 运行时和站点存储；iOS 使用主屏幕 Web App，不生成 Android 安装包。") }));
+      dialog.append(PR.el("a", {href: "/manifest.webmanifest", target: "_blank", rel: "noopener", text: PR.t("查看应用清单")}));
       message = PR.el("p", {role: "status"}); dialog.append(message);
       if (pwa) {
         dialog.append(PR.el("p", {class: "hint", text: PR.t("保存正文、已有译文和笔记，不下载原 PDF 或原页图。离线时不能发起翻译或 AI 问答。缓存不是备份，浏览器清理可能删除本地数据。") }));
@@ -82,23 +102,31 @@
       }
       document.body.append(dialog);
     }
-    dialog.showModal(); render().catch(error => { message.textContent = error.message; });
+    installState(); dialog.showModal(); render().catch(error => { message.textContent = error.message; });
   }
+  PR.openPwaSettings = open;
   document.addEventListener("DOMContentLoaded", () => {
-    const bar = document.querySelector(".topbar"); if (!bar) return;
-    const button = PR.el("button", {type:"button", class:"btn line pwa-button", text:PR.t("安装 / 离线"), "aria-label":PR.t("安装与离线阅读")});
-    button.onclick = open; bar.append(button);
     if (pwa) {
       const status = PR.el("div", {class:"pwa-status", role:"status"}); status.hidden = true;
       document.body.append(status);
-      PR.on("pwa-status", () => {
+      const sizeStatus = () => document.documentElement.style.setProperty("--pwa-status-height", (status.hidden ? 0 : status.getBoundingClientRect().height) + "px");
+      const updateStatus = () => {
         status.hidden = !pwa.offline && !pwa.blocked && !pwa.error && !pwa.updateWaiting;
         status.textContent = pwa.error || (pwa.blocked ? PR.t("请重新授权后同步修改") : pwa.offline ? PR.t("离线模式：仅可阅读本设备已保存的内容；修改等待同步") : PR.t("应用更新已准备好，保存笔记后关闭所有窗口再打开"));
+        sizeStatus();
         render().catch(() => {});
-      });
+      };
+      PR.on("pwa-status", updateStatus);
+      new ResizeObserver(sizeStatus).observe(status);
+      updateStatus();
     }
   });
   document.addEventListener("click", event => {
+    if (event.target.closest("[data-pwa-settings]")) {
+      event.preventDefault();
+      document.getElementById("settings")?.classList.remove("open");
+      open(); return;
+    }
     if (!pwa?.offline) return;
     const target = event.target.closest('a[href$=".pdf"], [data-act="page"], [data-act="pages"]');
     if (target) { event.preventDefault(); event.stopImmediatePropagation(); PR.toast(PR.t("原 PDF 和原页图未离线保存，请联网后查看。")); }

@@ -2,14 +2,18 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>EasyRead</title>
 <script src="/web/js/common/desktop-bridge.js"></script>
 <link rel="icon" href="/web/favicon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/web/pwa/icon-180.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/web/pwa/icon-180.png">
 <meta name="theme-color" content="#2d6173">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="EasyRead">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<script src="/web/js/common/pwa-window.js"></script>
 <link rel="stylesheet" href="/web/css/pwa.css">
 <link rel="stylesheet" href="/web/css/base.css">
 <link rel="stylesheet" href="/web/css/dropdown.css">
@@ -29,6 +33,7 @@
 <link rel="stylesheet" href="/web/css/settings-cloud.css">
 <link rel="stylesheet" href="/web/css/usage.css">
 <link rel="stylesheet" href="/web/css/library-search.css">
+<link rel="stylesheet" href="/web/css/chat-images.css">
 <script>try{var p=JSON.parse((localStorage.getItem("easyread-prefs")||localStorage.getItem("coread-prefs"))||"{}");var d=p.theme==="dark"||(p.theme!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.dataset.theme=d?"dark":"light"}catch(e){}</script>
 </head>
 <body>
@@ -43,7 +48,7 @@
   <nav class="library-workspaces" aria-label="工作区">
     <button class="btn line" id="libraryAskBtn">全库问 AI</button>
     <a class="btn line" href="/research">研究探索</a>
-    <a class="btn line" href="/web/tabs.html" id="workspaceBtn">多标签阅读</a>
+    <a class="btn line" href="/workspaces">研究空间</a>
   </nav>
   <button class="engine-chip" id="engineChip"></button>
   <button class="btn accent" id="importBtn"></button>
@@ -82,8 +87,9 @@
   <form>
     <div class="ask-head"><h2 id="libraryAskTitle">全库问 AI</h2><button class="btn" type="button" data-dismiss>关闭</button></div>
     <label for="libraryQuestion">想从文献里找什么？</label>
-    <textarea class="input" id="libraryQuestion" rows="2" maxlength="2000" required></textarea>
-    <div class="ask-head"><span class="hint">使用问 AI 的默认模型，只发送检索到的段落</span><button class="btn accent" type="submit">提问</button></div>
+    <div id="libraryImages"></div><div id="libraryImageStatus" class="hint" role="status"></div>
+    <textarea class="input" id="libraryQuestion" rows="2" maxlength="2000" placeholder="输入问题，或粘贴截图…"></textarea>
+    <div class="ask-head"><span class="hint">使用问 AI 的默认模型，发送检索到的段落与附图</span><button class="btn accent" type="submit">提问</button></div>
   </form>
   <div class="ask-status hint" role="status"></div>
   <div class="ask-answer"></div>
@@ -99,6 +105,7 @@
 <div id="toast" role="status"></div>
 
 <script src="/web/vendor/katex/katex.min.js"></script>
+<script src="/web/vendor/markdown-it.js"></script>
 <script src="/web/js/common/i18n.js"></script>
 <script src="/web/js/common/util.js"></script>
 <script src="/web/js/common/ai-language.js"></script>
@@ -110,14 +117,18 @@
 <script src="/web/js/common/confirm.js"></script>
 <script src="/web/js/common/translation-task.js"></script>
 <script src="/web/js/common/features.js"></script>
+<script src="/web/js/common/tabs-mode.js"></script>
 <script src="/web/js/common/pwa-db.js"></script>
+<script src="/web/js/common/connection.js"></script>
 <script src="/web/js/common/pwa.js"></script>
+<script src="/web/js/reader/whiteboard-drafts.js"></script>
 <script src="/web/js/common/pwa-ui.js"></script>
 <script src="/web/js/common/reader-typography.js"></script>
 <script src="/web/js/common/usage.js"></script>
 <script src="/web/js/common/theme.js"></script>
 <script src="/web/js/common/lang-toggle.js"></script>
 <script src="/web/js/library/app.js"></script>
+<script src="/web/js/reader/chat-images.js"></script>
 <script src="/web/js/library/library-search.js"></script>
 <script src="/web/js/common/cite.js"></script>
 <script src="/web/js/common/cite-zotero.js"></script>
@@ -142,6 +153,8 @@
 <script src="/web/js/common/settings-tabs.js"></script>
 <script src="/web/js/common/settings-proxy.js"></script>
 <script src="/web/js/common/settings-access.js"></script>
+<script src="/web/js/common/terminal-theme.js"></script>
+<script src="/web/js/common/terminal-touch.js"></script>
 <script src="/web/js/common/settings-terminal.js"></script>
 <script src="/web/js/common/settings-chat.js"></script>
 <script src="/web/js/common/settings-qa-cli.js"></script>
@@ -152,6 +165,9 @@
 <script src="/web/js/library/help.js"></script>
 <script src="/web/js/library/update.js"></script>
 <script src="/web/js/library/trash.js"></script>
+<script src="/web/js/common/task-monitor-runtime.js"></script>
+<script src="/web/js/common/activity-tasks.js"></script>
+<script src="/web/js/common/import-tasks.js"></script>
 <script src="/web/js/common/research-task-monitor.js"></script>
 </body>
 </html>
