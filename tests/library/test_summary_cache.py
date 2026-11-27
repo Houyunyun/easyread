@@ -156,6 +156,20 @@ class SummaryCacheTest(unittest.TestCase):
         self.assertEqual(len(self.lib.list()), 2)
         self.assertEqual(self.lib._summary_cache._papers, {})
 
+    def test_large_library_parallel_reads_preserve_order_and_invalidation(self):
+        for i in range(40):
+            self.paper(f"parallel{i:04d}")
+        expected = [self.lib.summary(ws) for ws in self.lib.all()]
+        self.assertEqual(self.lib.list(), expected)
+        with patch.object(Workspace, "load", side_effect=AssertionError("unexpected JSON read")):
+            self.assertEqual(self.lib.list(), expected)
+        changed = self.lib.ws("parallel0020")
+        changed.patch_item({"tags": ["updated"]})
+        with patch.object(self.lib, "_summary", wraps=self.lib._summary) as summary:
+            rows = self.lib.list()
+        self.assertEqual(summary.call_count, 1)
+        self.assertEqual(next(row for row in rows if row["id"] == changed.id)["tags"], ["updated"])
+
     def test_concurrent_lists_share_one_fill_and_independent_results(self):
         with patch.object(self.lib, "_summary", wraps=self.lib._summary) as summary:
             with ThreadPoolExecutor(max_workers=8) as pool:

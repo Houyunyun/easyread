@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,25 +21,31 @@ class _Entry:
 
 
 def _version(ws: Workspace) -> tuple:
-    # Do not import the image renderer just to stat its well-known output path.
-    paths = [ws.root / name for name in (
-        "paper.json", "item.json", "reader.json", "discussion.json", "job.json",
-        "source.pdf", "source.html", "pages/page-001.webp", "pages/web-cover.webp",
-    )]
-    versions = []
-    for path in paths:
+    names = ("paper.json", "item.json", "reader.json", "discussion.json", "job.json",
+             "source.pdf", "source.html")
+    def scan(folder, wanted):
+        found = {}
         try:
-            st = path.stat()
-            # As in passage_search, use file versions rather than reading JSON.
-            # Identity/ctime also catch atomic replacements preserving mtime/size.
-            versions.append((st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, st.st_ctime_ns))
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name in wanted:
+                        try:
+                            st = entry.stat()
+                            found[entry.name] = (st.st_mtime_ns, st.st_size, st.st_dev,
+                                                 st.st_ino, st.st_ctime_ns)
+                        except FileNotFoundError:
+                            pass
         except FileNotFoundError:
-            versions.append(None)
-    return tuple(versions)
+            pass
+        return tuple(found.get(name) for name in wanted)
+    # DirEntry metadata is supplied by Windows directory enumeration, avoiding
+    # one filesystem round trip for every missing or unchanged file.
+    return scan(ws.root, names) + scan(ws.root / "pages", ("page-001.webp", "web-cover.webp"))
+
 
 
 class SummaryCache:
-    def __init__(self, *, max_entries: int = 512, max_bytes: int = 8 * 1024 * 1024):
+    def __init__(self, *, max_entries: int = 2048, max_bytes: int = 16 * 1024 * 1024):
         self._papers: dict[Path, _Entry] = {}
         self._lock = threading.Lock()
         self._max_entries = max_entries
@@ -50,9 +58,8 @@ class SummaryCache:
     def snapshot(self, library) -> list[dict]:
         with self._lock:
             live, items, size = {}, [], 0
-            for ws in library.all():
-                # Capture before loading: repair/concurrent writes must trigger
-                # a later refresh, never label old data with a newer version.
+            def read_entry(ws):
+                # Capture before loading so concurrent writes invalidate the next read.
                 version = _version(ws)
                 entry = self._papers.get(ws.root)
                 try:
@@ -60,14 +67,24 @@ class SummaryCache:
                     if entry is None or entry.version != version:
                         summary, cacheable = library._summary(ws)
                         entry = _Entry(version, summary, len(json.dumps(summary, ensure_ascii=False).encode("utf-8")))
-                    items.append(deepcopy(entry.summary))
-                    if cacheable and len(live) < self._max_entries and size + entry.size <= self._max_bytes:
-                        live[ws.root] = entry
-                        size += entry.size
+                    return ws.root, entry, cacheable, deepcopy(entry.summary)
                 except DataReadError as e:
-                    # Do not retain failures: retry and localize on each request.
-                    items.append({"id": ws.id, "title_en": ws.id, "tags": [],
-                                  "status": "unread", "load_error": tr(
-                                      "无法读取数据文件：{path}；原文件已保留，请从备份恢复或联系维护者", path=str(e.path))})
+                    return ws.root, None, False, {"id": ws.id, "title_en": ws.id, "tags": [],
+                        "status": "unread", "load_error": tr(
+                            "无法读取数据文件：{path}；原文件已保留，请从备份恢复或联系维护者", path=str(e.path))}
+            workspaces = library.all()
+            def collect(results):
+                nonlocal size
+                for root, entry, cacheable, row in results:
+                    items.append(row)
+                    if cacheable and len(live) < self._max_entries and size + entry.size <= self._max_bytes:
+                        live[root] = entry
+                        size += entry.size
+            # map preserves ordering; the outer lock serializes cache publication.
+            if len(workspaces) < 32:
+                collect(map(read_entry, workspaces))
+            else:
+                with ThreadPoolExecutor(max_workers=32) as pool:
+                    collect(pool.map(read_entry, workspaces))
             self._papers = live  # Prune deletions, including external removals.
             return items

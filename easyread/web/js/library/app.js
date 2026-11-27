@@ -73,7 +73,7 @@
           timedOut = true;
           reject(new Error(PR.t("文献库加载超时，请重试")));
           controller.abort();
-        }, 10000);
+        }, 60000);
       });
       const request = PR.pwa ? PR.pwa.json("/api/library").then(d => {
         responded = true;

@@ -192,8 +192,8 @@ class Workspace:
 
     PARTS = ("paper", "discussion", "reader", "layout", "item")
 
-    def __init__(self, root: Path):
-        self.root = Path(root).resolve()
+    def __init__(self, root: Path, *, resolved: bool = False):
+        self.root = Path(root) if resolved else Path(root).resolve()
 
     @property
     def id(self) -> str:

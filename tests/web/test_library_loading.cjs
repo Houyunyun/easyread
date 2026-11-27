@@ -148,6 +148,9 @@ test("a timed-out request is aborted and its late empty response cannot replace 
   p.setLibraryRead((options, attempt) => attempt === 1 ? slow.promise : retry.promise);
   await p.boot();
   await p.advance(10000);
+  assert.equal(p.requests[0].options.signal.aborted, false);
+  assert.equal(p.PR.lib.loadStatus, "loading");
+  await p.advance(50000);
   assert.equal(p.requests[0].options.signal.aborted, true);
   assert.equal(p.PR.lib.loadStatus, "error");
   assert.match(p.node("#list").innerHTML, /文献库加载超时/);

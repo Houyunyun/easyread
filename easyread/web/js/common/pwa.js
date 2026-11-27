@@ -32,7 +32,7 @@
   const ready = initScope().catch(error => { storageEnabled = false; fail(error); });
   async function json(url, options = {}) {
     const started = Date.now();
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 6000);
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), url === "/api/library" ? 60000 : 6000);
     let response;
     try { response = await fetch(url, {cache: "no-store", ...options, signal: controller.signal}); }
     catch (error) { offline = true; emit(); throw error; }

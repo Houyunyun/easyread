@@ -4,9 +4,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urldefrag, urlparse
@@ -39,7 +41,20 @@ class Library:
         return Workspace(p) if (p / "paper.json").exists() else None
 
     def all(self) -> list[Workspace]:
-        return [Workspace(p) for p in sorted(self.root.iterdir()) if p.is_dir() and not p.name.startswith(".") and (p / "paper.json").exists()]
+        with os.scandir(self.root) as entries:
+            paths = sorted((e for e in entries if not e.name.startswith(".") and e.is_dir()), key=lambda e: e.name)
+        def workspace(entry):
+            p = self.root / entry.name
+            if not (p / "paper.json").exists():
+                return None
+            # root is already canonical; resolve only links/junctions, not every
+            # ordinary directory on every poll (costly on Windows filter drivers).
+            linked = entry.is_symlink() or getattr(entry, "is_junction", lambda: False)()
+            return Workspace(p, resolved=not linked)
+        if len(paths) < 32:
+            return [ws for p in paths if (ws := workspace(p)) is not None]
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            return [ws for ws in pool.map(workspace, paths) if ws is not None]
 
     # ---------- 列表摘要 ----------
     def summary(self, ws: Workspace, *, repair: bool = True) -> dict:
